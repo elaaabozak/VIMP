@@ -36,4 +36,4 @@ Whether you want to jump into a session with friends, run your own dedicated ser
 <img width="1344" height="756" alt="Gemini_Generated_Image_boeai2boeai2boea" src="https://github.com/user-attachments/assets/1984cd35-951c-4ab2-ab0f-0cb851d29992" />
 
 
-## > **Status:** [Private tetsing] - Available within the week.
+## > **Status:** [Private testing] - Available within the week.
