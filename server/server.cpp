@@ -66,6 +66,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <ctime>
 #include <filesystem>
@@ -227,6 +228,7 @@ namespace
         std::size_t outBytes = 0;      // bytes queued or being sent
         std::atomic<bool> closing{ false };   // kicked: what is queued (the reason) goes out, then the socket is shut
         ULONGLONG closingAt = 0;
+        std::string endWhy;            // why the connection ended, the first reason kept, for the log; under sendLock
         std::condition_variable outReady;
         std::thread writer;
         vimp_sec::Channel sec;         // finding 1: set up by the client's VIC1 line; every line after it is encrypted
@@ -269,7 +271,11 @@ namespace
         float x = 0, y = 0, z = 0, heading = 0;
         int driver = 0;       // the player driving it now, 0 parked
         std::string damage, look; // key and payload retained when parked
+        int heldFor = 0;      // the player whose connection was lost at its wheel: theirs again wherever they are
+        ULONGLONG heldUntil = 0;
+        bool HeldFor(int id) const { return heldFor == id && GetTickCount64() < heldUntil; }
     };
+    constexpr ULONGLONG kHoldLostMs = 30000;   // a game waits 15 s for its server
     std::deque<WorldVehicle> g_worldVehicles;
     int g_nextVehicleKey = 0;
     std::map<std::string, std::string> g_convars;   // "set <name> <value>" lines of server.cfg
@@ -720,8 +726,10 @@ namespace
     constexpr std::size_t kSendQueueBytes = 8u << 20;
 
     // Under c.sendLock: nothing more goes to this connection; its writer stops and its reader ends it.
-    void MarkDead(Client& c)
+    void MarkDead(Client& c, const std::string& why)
     {
+        if (c.endWhy.empty())
+            c.endWhy = why;
         c.dead = true;
         c.outReady.notify_all();
         shutdown(c.socket, SD_BOTH);
@@ -742,11 +750,13 @@ namespace
             c->outQueue.pop_front();
             l.unlock();
             bool ok = true;
+            int error = 0;
             for (const char *at = data.data(), *end = at + data.size(); at < end;)
             {
                 const int n = send(c->socket, at, static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(end - at), 1u << 20)), 0);
                 if (n <= 0)
                 {
+                    error = WSAGetLastError();
                     ok = false;
                     break;
                 }
@@ -755,7 +765,11 @@ namespace
             l.lock();
             c->outBytes -= data.size();
             if (!ok)
+            {
+                if (c->endWhy.empty())
+                    c->endWhy = "sending to it failed, Windows error " + std::to_string(error);
                 c->dead = true;
+            }
             c->outReady.notify_all();
         }
         c->dead = true;
@@ -828,7 +842,7 @@ namespace
         {
             if (!c.outReady.wait_for(l, std::chrono::seconds(10), [&] { return c.dead.load() || c.closing || c.outBytes < kSendQueueBytes / 2; }))
             {
-                MarkDead(c);
+                MarkDead(c, "a file it asked for was not read for 10 s");
                 return;
             }
             if (c.dead.load() || c.closing)
@@ -851,13 +865,13 @@ namespace
         std::string data = c.sec.Ready() ? c.sec.Seal(line + "\n") : line + "\n";
         if (data.empty())
         {
-            MarkDead(c);
+            MarkDead(c, "a line could not be encrypted");
             return;
         }
         if (c.outBytes + data.size() > kSendQueueBytes)
         {
             Log(c.address + ": more than " + std::to_string(kSendQueueBytes >> 20) + " MB not read by this connection: dropped");
-            MarkDead(c);
+            MarkDead(c, "it did not read what was sent to it");
             return;
         }
         c.outBytes += data.size();
@@ -1410,6 +1424,10 @@ namespace
             for (auto& o : g_clients)   // item 6: only the players of its own bucket are shown to it
                 if (o->game && o->id != c.id && !o->lastPos.empty() && o->bucket == c.bucket)
                     others.push_back(o);
+            // The older connection is not gone yet: what it drove is theirs again on this one.
+            for (WorldVehicle& v : g_worldVehicles)
+                if (v.driver == c.id)
+                    v.driver = 0, v.heldFor = c.id, v.heldUntil = GetTickCount64() + kHoldLostMs;
         }
         BOOL noDelay = TRUE;   // small lines 20 times a second: no Nagle delay
         setsockopt(c.socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
@@ -1591,6 +1609,10 @@ namespace
                 if (d < best)
                     best = d, cur = &v;
             }
+            // Back after a lost connection: they drove on meanwhile.
+            if (WorldVehicle* held = requested ? FindWorldVehicle(requested) : nullptr;
+                !cur && held && held->HeldFor(c.id) && !held->driver && held->bucket == c.bucket && held->model == f[5])
+                cur = held;
             if (!cur)
             {
                 if (requested) { c.driveKey = 0; return; }
@@ -1612,6 +1634,7 @@ namespace
             }
         }
         cur->driver = c.id;
+        cur->heldFor = 0;
         cur->x = x, cur->y = y, cur->z = z, cur->heading = heading;
         c.driveKey = cur->key;
     }
@@ -1622,7 +1645,7 @@ namespace
         c.passengerKey = 0;
         c.passengerSeat = -1;
         if (WorldVehicle* v = FindWorldVehicle(c.driveKey); v && v->driver == c.id)
-            v->driver = 0;
+            v->driver = 0, v->heldFor = c.id, v->heldUntil = GetTickCount64() + kHoldLostMs;
         c.driveKey = 0;
     }
 
@@ -1771,7 +1794,7 @@ namespace
                 } else if (requested) {
                     const auto* car = FindWorldVehicle(requested);
                     if (!car || car->bucket != c.bucket || car->model != f[5] || (car->driver && car->driver != c.id)) return;
-                    if (requested != priorKey && !pos.nearTo({car->x, car->y, car->z}, 8)) return;
+                    if (requested != priorKey && !car->HeldFor(c.id) && !pos.nearTo({car->x, car->y, car->z}, 8)) return;
                 }
             }
             TrackDriving(c, arg, requested);
@@ -3082,11 +3105,22 @@ namespace
         std::string buffer, wire;   // wire: encrypted bytes not yet a whole frame (finding 1)
         char chunk[4096];
         bool helloed = false, guestRequested = false;
+        // The first reason is the one that counts: what follows a failed send is only its consequence.
+        const auto because = [&c](const std::string& why) {
+            std::lock_guard<std::mutex> l(c->sendLock);
+            if (c->endWhy.empty())
+                c->endWhy = why;
+        };
         for (;;)
         {
             const int n = recv(c->socket, chunk, sizeof(chunk), 0);
             if (n <= 0 || c->closing)
+            {
+                const int error = n < 0 ? WSAGetLastError() : 0;
+                because(c->closing ? "closed by the server" : n == 0 ? "closed by the player's game"
+                                                                     : "connection lost, Windows error " + std::to_string(error));
                 break;
+            }
             // Security review 2026-12-17, item 5: a line is 128 KB at most once the player is in (a client
             // script's event carries up to 64 KB, SEVENT), 16 KB before (HELLO, DISCORD, GAME, INFO). The encrypted
             // bytes waiting for the rest of a frame are bounded the same way (they could reach 16 MB before login).
@@ -3095,12 +3129,18 @@ namespace
             {
                 wire.append(chunk, n);
                 if (wire.size() > lineCap + 8192 || !c->sec.Open(wire, buffer))
+                {
+                    because("an encrypted frame was too big or damaged");
                     break;   // a frame changed, replayed or too big: the connection ends
+                }
             }
             else
                 buffer.append(chunk, n);
             if (buffer.size() > lineCap)
+            {
+                because("a line was too long");
                 break;   // a line that never ends
+            }
             // The lines are read from 'at' and the buffer is cut once afterwards (one erase per line was quadratic).
             std::size_t at = 0;
             for (auto nl = buffer.find('\n'); nl != std::string::npos; nl = buffer.find('\n', at))
@@ -3174,6 +3214,7 @@ namespace
                     KeepAlive(c->socket);
                     Log(c->name + ": game connected from " + c->address);
                     Send(*c, WorldLine());
+                    Send(*c, "SYNCED");   // everything was told: a game back from a lost connection drops what was not
                     continue;
                 }
                 if (cmd == "POS" && c->game)
@@ -3416,8 +3457,10 @@ namespace
                         auto* car = FindWorldVehicle(key);
                         // Parked (nobody drives it), in this player's bucket, by them, and moved a little: no teleport.
                         if (!car || car->driver || car->bucket != c->bucket || !c->recent() ||
-                            !to.nearTo(c->position(), 60) || !to.nearTo(validation::Point{ car->x, car->y, car->z }, 40))
+                            !to.nearTo(c->position(), 60) ||
+                            (!car->HeldFor(c->id) && !to.nearTo(validation::Point{ car->x, car->y, car->z }, 40)))
                             continue;
+                        car->heldFor = 0;
                         car->x = to.x;
                         car->y = to.y;
                         car->z = to.z;
@@ -3821,7 +3864,10 @@ namespace
                 else if (cmd == "FGET" && c->joined)
                     SendDataFile(*c, arg);
                 else if (cmd == "BYE")
+                {
+                    because("the player left");
                     goto done;
+                }
                 if (c->closing)
                     goto done;   // kicked: nothing more it sends is read
             }
@@ -3878,7 +3924,12 @@ namespace
                     std::lock_guard<std::mutex> l(g_lock);
                     ReleaseDriving(*c);   // their vehicle stays where they left it
                 }
-                Log(c->name + ": game disconnected");
+                std::string why;
+                {
+                    std::lock_guard<std::mutex> l(c->sendLock);
+                    why = c->endWhy;
+                }
+                Log(c->name + ": game disconnected (" + (why.empty() ? "closed by the server" : why) + ")");
                 BroadcastGames("GONE\t" + std::to_string(c->id), c->id);
                 bool led = false;
                 {
@@ -4060,7 +4111,7 @@ int main(int argc, char** argv)
     if (listener == INVALID_SOCKET || bind(listener, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(listener, 16) != 0)
     {
         Log("could not listen on TCP " + std::to_string(g_cfg.port) + " (already in use?)");
-        return 1;
+        std::_Exit(1);   // threads are running: a plain return destroyed what they use (crash of 2026-12-19 03:08)
     }
     Log("VIMP server \"" + g_cfg.name + "\" listening on TCP " + std::to_string(g_cfg.port) + ", " + std::to_string(g_cfg.maxPlayers) +
         " players max, " + (g_cfg.password.empty() ? "no password" : "password set") + ", " + (g_cfg.listed ? "listed" : "hidden") +
@@ -4070,7 +4121,7 @@ int main(int argc, char** argv)
     if (!vimp_sec::LoadOrCreateIdentity((ExeDir() / "server.key").wstring(), g_identity))
     {
         Log("cannot make the server's identity key (server.key): no encrypted connections, the server stops");
-        return 1;
+        std::_Exit(1);
     }
     Log("identity key " + vimp_sec::Fingerprint(g_identity.publicHex) + " (server.key: keep it, never share it)");
     ReadLoadingAssets();

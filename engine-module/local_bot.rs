@@ -266,7 +266,11 @@ pub(super) fn join(name: &str, key: &str) -> Result<(Peer, Peer)> {
     Ok((l, g))
 }
 pub(super) fn join_with_id(name: &str, key: &str) -> Result<(Peer, Peer, u32)> {
-    let address = ADDRESS.to_owned();
+    let (lobby, session) = join_lobby(name, key)?;
+    let (game, id) = join_game(&session, key)?;
+    Ok((lobby, game, id))
+}
+pub(super) fn join_lobby(name: &str, key: &str) -> Result<(Peer, String)> {
     let mut s = TcpStream::connect_timeout(&ADDRESS.parse()?, CONNECT_TIMEOUT)?;
     s.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -288,9 +292,13 @@ pub(super) fn join_with_id(name: &str, key: &str) -> Result<(Peer, Peer, u32)> {
         .nth(1)
         .context("missing local session")?
         .to_owned();
+    Ok((lobby, session))
+}
+/// The game connection of a player in the lobby; also one that comes back after a lost one.
+pub(super) fn join_game(session: &str, key: &str) -> Result<(Peer, u32)> {
     let (s, sec, pending) = connect(&Config {
-        address,
-        session,
+        address: ADDRESS.to_owned(),
+        session: session.to_owned(),
         server_identity: key.to_owned(),
     })?;
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -301,5 +309,5 @@ pub(super) fn join_with_id(name: &str, key: &str) -> Result<(Peer, Peer, u32)> {
         .nth(1)
         .context("missing local id")?
         .parse()?;
-    Ok((lobby, game, id))
+    Ok((game, id))
 }

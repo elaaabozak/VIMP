@@ -413,7 +413,10 @@ AddEventHandler('VIMPSpawn:list', function(list)
 end)
 
 -- The server's loading screen stays until the menu shows, not over the world before it (user, 2026-12-18).
-local holding = Config.ShowOnSpawn and SetLoadingScreenHeld and SetLoadingScreenHeld(true) or false
+-- In the world already when this starts: the connection was lost and came back, or the resource was restarted. The
+-- menu does not open by itself then (it did while driving, user test 2026-12-19 02:56); its key still opens it.
+local already = IsWorldReady and IsWorldReady() or false
+local holding = Config.ShowOnSpawn and not already and SetLoadingScreenHeld and SetLoadingScreenHeld(true) or false
 local function letGo()
     if holding then holding = false ShutdownLoadingScreen() end
 end
@@ -438,7 +441,7 @@ CreateThread(function()
     end
     Wait(1000)
     letGo()
-    if Config.ShowOnSpawn then openMenu() end
+    if Config.ShowOnSpawn and not already then openMenu() end
     if not GetEntityHealth and not GetOwnHealth then return end
     local zeroSince
     while true do

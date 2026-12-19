@@ -2,7 +2,8 @@
 //! calls. The natives called in the first minute of a session are the game's everyday ones; after
 //! that, each native called for the first time is written once in VIMP.log with the time. Opening
 //! the phone, calling the companion or the focus then shows which natives they use, so a server
-//! rule can stop them in the engine (user, 2026-12-18: everything must be stopped at the native).
+//! rule can stop them in the engine. One not called for [`QUIET`] is written again when it comes back, with
+//! its arguments: opening, closing and a second cash machine all show (user, 2026-12-19). (User, 2026-12-18: everything must be stopped at the native).
 //!
 //! Off by default: hooking every handler costs time on each call.
 
@@ -15,6 +16,8 @@ use viengine_loader::callhook::{self, Before, Regs};
 /// Most handlers hooked (each needs its own counting routine).
 const MOST: usize = 8192;
 const BASELINE: Duration = Duration::from_secs(60);
+/// A native not called for this long is news again at its next call.
+const QUIET: Duration = Duration::from_secs(12);
 
 static COUNTS: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
 static HASHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -54,8 +57,12 @@ fn note_arguments(w: usize, regs: *mut Regs) {
     let Some(args) = (unsafe { super::native::arguments((*regs).rcx as usize) }) else { return };
     let Ok(mut calls) = WANTED_CALLS.try_lock() else { return };
     WANTED_SEEN[w].fetch_add(1, Ordering::Relaxed);
-    let cells = args.iter().map(|&a| text_at(a as usize).map_or_else(|| format!("{a:x}"), |t| format!("{a:x}={t:?}"))).collect::<Vec<_>>().join(" ");
-    calls.push((w, cells, scripts_text(&scripts_on_stack(regs as usize))));
+    calls.push((w, cells_text(&args), scripts_text(&scripts_on_stack(regs as usize))));
+}
+
+/// Arguments as the log writes them, with the text of those that point to one.
+fn cells_text(args: &[u64]) -> String {
+    args.iter().map(|&a| text_at(a as usize).map_or_else(|| format!("{a:x}"), |t| format!("{a:x}={t:?}"))).collect::<Vec<_>>().join(" ")
 }
 
 /// The short plain text an argument points to, when it is one.
@@ -70,7 +77,8 @@ fn text_at(at: usize) -> Option<String> {
     (end >= 3 && bytes[..end].iter().all(|b| (0x20..0x7F).contains(b))).then(|| String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
-static CALLERS: Mutex<Vec<(usize, Vec<(u32, u16)>)>> = Mutex::new(Vec::new());
+/// Handler, arguments, scripts on the stack of a call to write.
+static CALLERS: Mutex<Vec<(usize, String, Vec<(u32, u16)>)>> = Mutex::new(Vec::new());
 /// Bytes of the stack read above the saved registers (the script machine's frames are there).
 const STACK_READ: usize = 4096;
 /// The bytes of a thread an address in the stack may point into.
@@ -82,7 +90,7 @@ unsafe extern "C" fn seen<const I: usize>(regs: *mut Regs) {
         note_arguments(usize::from(wanted) - 1, regs);
     }
     if COUNTS[I].fetch_add(1, Ordering::Relaxed) == 0 && ARMED.load(Ordering::Relaxed) && !KNOWN[I].load(Ordering::Relaxed) {
-        note_callers(I, regs as usize);
+        note_callers(I, regs);
     }
 }
 
@@ -113,12 +121,17 @@ fn routine(i: usize) -> Before {
 }
 
 #[cold]
-fn note_callers(i: usize, stack: usize) {
+fn note_callers(i: usize, regs: *mut Regs) {
+    if regs.is_null() {
+        return;
+    }
     let Ok(mut callers) = CALLERS.try_lock() else { return };
     if callers.len() >= 64 || callers.iter().any(|c| c.0 == i) {
         return;
     }
-    callers.push((i, scripts_on_stack(stack)));
+    // SAFETY: the hook supplies the saved registers; RCX holds the native's context on this build.
+    let cells = unsafe { super::native::arguments((*regs).rcx as usize) }.map(|a| cells_text(&a)).unwrap_or_default();
+    callers.push((i, cells, scripts_on_stack(regs as usize)));
 }
 
 /// The script threads that the `STACK_READ` bytes of stack above `stack` point into: `(name hash,
@@ -231,9 +244,11 @@ struct Study {
     since: Option<Instant>,
     last: Option<Instant>,
     known: Vec<bool>,
+    /// When each was last called.
+    called: Vec<Instant>,
     told: bool,
 }
-static STUDY: Mutex<Study> = Mutex::new(Study { since: None, last: None, known: Vec::new(), told: false });
+static STUDY: Mutex<Study> = Mutex::new(Study { since: None, last: None, known: Vec::new(), called: Vec::new(), told: false });
 
 /// Each frame on the game's script thread, in a session.
 pub(super) fn tick(now: Instant) {
@@ -252,19 +267,31 @@ pub(super) fn tick(now: Instant) {
     let hashes = HASHES.lock().unwrap_or_else(|e| e.into_inner());
     if s.known.len() != hashes.len() {
         s.known = vec![false; hashes.len()];
+        s.called = vec![now; hashes.len()];
     }
     let learning = now.duration_since(since) < BASELINE;
     let callers = std::mem::take(&mut *CALLERS.lock().unwrap_or_else(|e| e.into_inner()));
     for (i, hash) in hashes.iter().enumerate() {
         let calls = COUNTS[i].swap(0, Ordering::Relaxed);
-        if calls == 0 || s.known[i] {
+        if calls == 0 {
+            if s.known[i] && now.duration_since(s.called[i]) >= QUIET {
+                KNOWN[i].store(false, Ordering::Relaxed);
+            }
             continue;
         }
-        s.known[i] = true;
+        s.called[i] = now;
+        let again = std::mem::replace(&mut s.known[i], true);
+        if again && KNOWN[i].load(Ordering::Relaxed) {
+            continue;
+        }
         KNOWN[i].store(true, Ordering::Relaxed);
         if !learning {
-            let scripts = callers.iter().find(|c| c.0 == i).map(|c| scripts_text(&c.1)).unwrap_or_default();
-            tracing::info!(hash = format_args!("{hash:016X}"), calls, scripts, "VIEngine native study: a native called for the first time");
+            let (arguments, scripts) = callers.iter().find(|c| c.0 == i).map(|c| (c.1.as_str(), scripts_text(&c.2))).unwrap_or_default();
+            if again {
+                tracing::info!(hash = format_args!("{hash:016X}"), calls, arguments, scripts, "VIEngine native study: called again after a while");
+            } else {
+                tracing::info!(hash = format_args!("{hash:016X}"), calls, arguments, scripts, "VIEngine native study: a native called for the first time");
+            }
         }
     }
     if !learning && !s.told {

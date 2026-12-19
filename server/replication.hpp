@@ -92,9 +92,9 @@ int configure(unsigned bit, int player, int action);
 // What the players of this server may do: server.cfg decides, server Lua may change it, for everyone or for one player.
 enum Rule : unsigned {
     Pvp=1, VehicleTheft=2, Loot=4, SlowMotion=8, QuickSelect=16,
-    Money=32, Radio=64, Phone=128, Companion=256, CharacterSwitch=512, WeaponWheel=1024, Emotes=2048, Minimap=4096, Voice=8192, GameHud=16384, Highlight=32768, GameMap=65536, Interactions=131072, Scenarios=262144, ParkedVehicles=524288, Speech=1048576,
+    Money=32, Radio=64, Phone=128, Companion=256, CharacterSwitch=512, WeaponWheel=1024, Emotes=2048, Minimap=4096, Voice=8192, GameHud=16384, Highlight=32768, GameMap=65536, Interactions=131072, Scenarios=262144, ParkedVehicles=524288, Speech=1048576, VimpMinimap=2097152,
     // The game's own parts are all off unless server.cfg turns them on (user, 2026-12-18).
-    DefaultRules=Pvp|Radio|Voice
+    DefaultRules=Pvp|Radio|Voice|VimpMinimap
 };
 inline constexpr Option rules[] = {
     {"pvp",Pvp, "Players can hurt each other."},
@@ -120,7 +120,8 @@ inline constexpr Option rules[] = {
     {"interactions",Interactions, "The game's own interactions with the world: shop counters, drinks machines, tills (the F prompts). Off: stopped in the engine."},
     {"scenarios",Scenarios, "Street scenes: the characters the game places sitting, working, talking or smoking. Off: removed, even with ambient_peds = on."},
     {"parked_vehicles",ParkedVehicles, "The game's parked vehicles. Off: removed, even with ambient_traffic = on. Vehicles of players and of the server stay."},
-    {"speech",Speech, "The game's own lines said by the players' characters. Off: they stay silent (VIMP's voice is not changed)."}
+    {"speech",Speech, "The game's own lines said by the players' characters. Off: they stay silent (VIMP's voice is not changed)."},
+    {"vimp_minimap",VimpMinimap, "The server's own minimap (VIMPMaps), drawn by the engine for every picture shown. Off: no minimap at all."}
 };
 inline unsigned rule(std::string_view name) {
     for (auto option : rules) if (name == option.name) return option.bit;

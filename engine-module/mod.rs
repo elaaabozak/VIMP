@@ -12,6 +12,7 @@ mod calls;
 mod lua;
 pub(crate) mod native;
 mod netdebug;
+mod minimap;
 pub mod network;
 mod native_entities;
 mod appearance;

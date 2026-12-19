@@ -106,6 +106,8 @@ Config.Engine = true
 Config.Fuel = true
 -- An empty tank stops the engine (the game itself lets the vehicle drive on). Needs Config.Fuel.
 Config.StopWhenEmpty = true
+-- The part of the tank counted as empty: the game uses the last drops very slowly, and the vehicle drove on.
+Config.EmptyAt = 0.015
 -- The engine's light and the fuel's fill turn amber, then red, at this much left (in percent).
 Config.Low = 40
 Config.Bad = 15

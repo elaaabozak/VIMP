@@ -104,6 +104,8 @@ natives! {
     SirenSet = 0xBF8D_B170_0AE9_3DC1,
     // SET_VEHICLE_HAS_MUTED_SIRENS (vehicle, bool), read in its handler.
     MuteSirens = 0xA8F2_1F3C_1960_BF50,
+    // _SET_VEHICLE_SPECIAL_LIGHTS (vehicle, bool): the game's scripts turn a siren on with it (supposed, native.rs).
+    SpecialLights = 0x1B91_07B9_A2DD_FF65,
     HeadlightState = 0x869C_1F48_18C6_90F1,
     RadioTuned = 0x54A9_D57A_BE78_4094,
     RadioStation = 0x3834_62BD_52AD_0E50,
@@ -206,6 +208,14 @@ natives! {
     FullyLooted = 0x7001_6772_9430_A0C2,
     // _PREVENT_ENTITY_INTERACTION (entity, bool), read in its handler.
     PreventInteraction = 0xFB52_909D_66F4_178B,
+    // _GET_ENTITY_INTERACTION_ENABLED (entity, place 0 to 3), _SET_ENTITY_INTERACTION_ENABLED (entity, place, on, sent).
+    InteractionOn = 0x84E5_854E_21FE_B0E7,
+    SetInteraction = 0x7B6D_151A_C33A_A2EA,
+    // _BLOCK_ENTITY_INTERACTION (entity, bool), _SET_BLOCK_ENTITY_FOR_PLAYER_INTERACTION (player, entity, bool), and
+    // whether it is in that list. All read in their handlers.
+    BlockObject = 0x6B50_ABCA_E5A2_3505,
+    BlockForPlayer = 0xB755_62FC_1AFD_D722,
+    IsBlocked = 0xD77E_69A9_8E34_41C5,
     NoCrashSlowMotion = 0xDF8B_1477_D845_EC92,
     AbilityActive = 0x8256_9A0F_4E9D_DC34,
     AbilityDisabled = 0x10FE_878A_519C_8447,
@@ -491,6 +501,12 @@ struct Inbox {
     traffic: Vec<Rider>,
     /// The session ended: what was made for it goes.
     ended: bool,
+    /// The connection is lost: the standing vehicles asked for are told again, what is here stays.
+    lost: bool,
+    /// The standing vehicles told since then, by key: where, heading.
+    retold: Option<HashMap<u32, ([f32; 3], f32)>>,
+    /// All of them, once the server said it told everything, and when.
+    resync: Option<(Instant, HashMap<u32, ([f32; 3], f32)>)>,
     /// Standing vehicles another player's game saw moved: key, place, rotation (as Rotation reads it).
     car_moves: VecDeque<(u32, [f32; 3], [f32; 3])>,
     /// Damage another player did to this player's vehicle: who, its key, body and engine points (of 250).
@@ -626,7 +642,11 @@ pub(super) fn receive(fields: &[&str]) -> bool {
                 && model != 0
                 && to.cars.len() < 128
             {
-                to.cars.push_back(WorldCar { key: fields.get(7).and_then(|v| v.parse().ok()), model, at, heading });
+                let key = fields.get(7).and_then(|v| v.parse().ok());
+                if let (Some(key), Some(all)) = (key, &mut to.retold) {
+                    all.insert(key, (at, heading));
+                }
+                to.cars.push_back(WorldCar { key, model, at, heading });
             }
         }
         // VEHMOVE <key> <x> <y> <z> <pitch> <roll> <yaw>: a standing vehicle pushed or turned over.
@@ -694,6 +714,22 @@ pub(super) fn channels(mask: u32) {
         to.looks.clear();
         to.clear_paint = true;
     }
+}
+
+/// The connection is lost and waited for: nothing made here goes (a vehicle deleted around the player, or under
+/// them, for a cut of a second; user 2026-12-19).
+pub(super) fn connection_lost() {
+    let mut to = inbox();
+    (to.lost, to.retold, to.resync) = (true, Some(HashMap::new()), None);
+    to.cars.clear();
+    to.blasts.clear();
+    to.hurt.clear();
+    to.car_hurt.clear();
+}
+/// The server told everything again.
+pub(super) fn synced() {
+    let mut to = inbox();
+    to.resync = to.retold.take().map(|all| (Instant::now(), all));
 }
 
 pub(super) fn session_ended() {
@@ -1100,6 +1136,22 @@ fn send_damage(g: &mut impl Game, me: &mut Me, car: Handle, key: u32, now: Insta
     network::send_line(format!("DMG\t{key}\t{}\n", damage.map(|b| format!("{b:02x}")).concat()));
 }
 
+/// The least engine a standing vehicle is given, out of 250: 20 %, where a damaged one was seen to stay.
+const STANDING_ENGINE: u8 = 50;
+
+/// A vehicle left with its engine nearly dead (6 %) caught fire when it was made again as the player came by
+/// (user test 2026-12-19 03:00, cause supposed). One already worse here keeps its engine: nothing is put out.
+fn standing_damage(g: &mut impl Game, car: Handle, mut want: [u8; 6]) -> [u8; 6] {
+    if want[5] >= STANDING_ENGINE {
+        return want;
+    }
+    let told = want[5];
+    let here = g.float(N::EngineHealth, &car).map_or(STANDING_ENGINE, |v| (v.clamp(0., 1.) * 250. + 0.5) as u8);
+    want[5] = here.min(STANDING_ENGINE);
+    tracing::info!(told, here, given = want[5], "VIEngine replication: a standing vehicle's engine was nearly dead (out of 250)");
+    want
+}
+
 /// Gives a copy's vehicle its driver's damage: only what differs.
 fn show_damage(g: &mut impl Game, car: Handle, want: [u8; 6]) {
     let Some(mut have) = read_damage(g, car) else { return };
@@ -1280,6 +1332,9 @@ impl World {
     fn tick(&mut self, g: &mut impl Game, own: [Option<Handle>; 2], me: [f32; 3], now: Instant) {
         let (clears, ended, moved, forget_props) = {
             let mut from = inbox();
+            if std::mem::take(&mut from.lost) {
+                self.waiting.retain(|w| w.key.is_none());
+            }
             self.waiting.extend(from.cars.drain(..));
             (std::mem::take(&mut from.clears), std::mem::take(&mut from.ended), std::mem::take(&mut from.moved), std::mem::take(&mut from.clear_props))
         };
@@ -1304,12 +1359,16 @@ impl World {
         // Consume once after the native vehicle exists. Never call the game under the inbox lock.
         self.paint_parked(g, own[0], now);
         for (car, damage) in self.take_parked_damage() {
-            if Some(car) != own[0] { show_damage(g, car, damage); }
+            if Some(car) != own[0] {
+                let damage = standing_damage(g, car, damage);
+                show_damage(g, car, damage);
+            }
         }
         self.objects.tick(g, me, moved.into_iter(), now);
         // The one this player took is theirs now, and no longer looked after.
         self.parked.retain(|p| own[0] != Some(p.car));
         self.leave(g, own[0]);
+        self.reconcile(g, own, now);
         let mut gone = Vec::new();
         for (at, radius) in clears {
             self.waiting.retain(|w| gap(w.at, at) >= radius);
@@ -1341,9 +1400,66 @@ impl World {
         self.make(g, own, me, now);
     }
 
+    /// After a lost connection: the vehicles here against those the server told again. This player's own state is
+    /// told again too, the server forgot it with the old connection.
+    fn reconcile(&mut self, g: &mut impl Game, own: [Option<Handle>; 2], now: Instant) {
+        let told = {
+            let mut from = inbox();
+            // A little later: this player's place reaches the server first, or it refuses the rest.
+            if !from.resync.as_ref().is_some_and(|r| past(Some(r.0), now, 700)) {
+                return;
+            }
+            from.resync.take().map(|r| r.1).unwrap_or_default()
+        };
+        ME.with_borrow_mut(|me| {
+            me.own = Own::default();
+            me.signals = signals::Sender::default();
+            (me.damage_sent, me.damage_at) = (None, None);
+        });
+        // Taken by another player or cleared meanwhile: the server gives this player's vehicle a new key.
+        if let Some(car) = own[0]
+            && self.keys.get(&car).is_some_and(|k| !told.contains_key(k))
+        {
+            self.keys.remove(&car);
+        }
+        let mut gone = Vec::new();
+        let mut moved = 0;
+        for p in &mut self.parked {
+            let Some(key) = self.keys.get(&p.car) else { continue };
+            let Some(&(at, heading)) = told.get(key) else {
+                gone.push(p.car);
+                continue;
+            };
+            if Some(p.car) == own[1] && p.told.is_none() {
+                // Left by this player during the cut: the server has it where it lost them, and is told.
+                p.told = Some((at, [0., 0., heading]));
+            } else if p.settled
+                && let Some(here) = p.told.map(|t| t.0).or_else(|| g.vector(N::Coords, &[p.car[0], p.car[1], 0]))
+                && gap(here, at) > 1.5
+            {
+                g.place(p.car, at, heading);
+                (p.settled, p.asked, p.told) = (false, None, None);
+                moved += 1;
+            }
+        }
+        self.parked.retain(|p| !gone.contains(&p.car));
+        for &car in &gone {
+            self.keys.remove(&car);
+            g.delete_vehicle(car);
+        }
+        tracing::info!(told = told.len(), here = self.parked.len(), gone = gone.len(), moved, "VIEngine replication: the vehicles are as the server has them again");
+    }
+
     /// A standing vehicle near this player that was pushed, hit or turned over and is still again: its new
     /// place is told, so every game shows it there (user test 2026-12-18 18:04: pushed cars stayed put).
     fn tell_moves(&mut self, g: &mut impl Game, own: Option<Handle>, me: [f32; 3]) {
+        // Nothing is sent during a lost connection: told after it, once compared with the server's (`reconcile`).
+        {
+            let from = inbox();
+            if from.retold.is_some() || from.resync.is_some() {
+                return;
+            }
+        }
         for p in self.parked.iter_mut().filter(|p| p.settled && Some(p.car) != own) {
             let Some(&key) = self.keys.get(&p.car) else { continue };
             let Some(at) = g.vector(N::Coords, &[p.car[0], p.car[1], 0]) else { continue };
@@ -2253,6 +2369,7 @@ fn silence(g: &mut impl Game, e: Handle, car: bool, on: bool) {
         g.call(N::MuteSirens, &[e[0], e[1], off]);
         if on {
             g.call(N::SirenSet, &[e[0], e[1], 0]);
+            g.call(N::SpecialLights, &[e[0], e[1], 0]);
         }
     } else {
         g.call(N::SpeechOff, &[e[0], e[1], off]);
@@ -3032,7 +3149,7 @@ impl Copy {
     /// In another player's vehicle, or in this player's.
     fn ride(&mut self, g: &mut impl Game, world: &World, me: Surroundings, p: &Player, ped: Handle, owner: u32, now: Instant) {
         self.walk = Walk::default();
-        let car = if Some(owner) == network::local_player_id() { me.last_car } else { world.cars.get(&owner).copied() };
+        let car = if Some(owner) == network::player_id() { me.last_car } else { world.cars.get(&owner).copied() };
         let Some(car) = car.filter(|c| g.alive(*c)) else {
             self.passenger = None;
             g.place(ped, p.position, p.heading);

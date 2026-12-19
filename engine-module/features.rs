@@ -94,6 +94,11 @@ pub(super) fn server_cleared() -> (bool, bool) {
     (off & Feature::Pedestrians.bit() != 0, off & Feature::Traffic.bit() != 0)
 }
 
+/// Whether the server (or a script) turned the police off.
+pub(super) fn police_off() -> bool {
+    off() & Feature::Police.bit() != 0
+}
+
 /// Whether the copies of another game's pedestrians are shown here: this game's own stop coming.
 pub(super) fn crowd_elsewhere(shown: bool) {
     shared_elsewhere(Feature::Pedestrians, shown, "pedestrians");
@@ -231,6 +236,7 @@ static HANDLERS: OnceLock<[usize; CALLS.len()]> = OnceLock::new();
 
 pub(super) fn wanted_hashes() -> Vec<u64> {
     CALLS.iter().map(|c| c.hash)
+        .chain(SWITCHES.iter().map(|s| s.0))
         .chain(super::native_entities::CANDIDATES.iter().map(|c| c.1))
         .chain([0x7A22D9359FD97A42])
         .chain(super::replica::wanted())
@@ -244,13 +250,19 @@ pub(crate) fn find(code: &[u8], base: usize) -> Vec<super::scan::Hit> {
     let wanted = crate::multiplayer::features::wanted_hashes();
     let hits = super::scan::scan(code, &wanted);
     super::native_entities::report(&hits);
-    let handlers = std::array::from_fn(|i| {
-        let mut of = hits.iter().filter(|h| h.hash == CALLS[i].hash);
+    let handler = |hash: u64| {
+        let mut of = hits.iter().filter(|h| h.hash == hash);
         match (of.next(), of.next()) {
             (Some(hit), None) => base + hit.start,
             _ => 0,
         }
-    });
+    };
+    let handlers = std::array::from_fn(|i| handler(CALLS[i].hash));
+    let switches = SWITCHES.map(|s| handler(s.0));
+    if switches.contains(&0) {
+        tracing::warn!(?switches, "VIEngine features: a switch of the game's population was not found");
+    }
+    let _ = SWITCH_HANDLERS.set(switches);
     let found = handlers.iter().filter(|&&h| h != 0).count();
     if found < CALLS.len() {
         tracing::warn!(found, of = CALLS.len(), "VIEngine features: some of the game's functions were not found");
@@ -259,6 +271,47 @@ pub(crate) fn find(code: &[u8], base: usize) -> Vec<super::scan::Hit> {
     }
     let _ = HANDLERS.set(handlers);
     hits
+}
+
+/// _ENABLE_AMBIENT_POPULATION_TYPE(on, type 0 to 3) and _SET_AMBIENT_POPULATION_SUBTYPES_ENABLED(on, bits): the
+/// game's own switches of its whole population, read at the start of its work: nothing is asked for at all. The
+/// densities above only make it rare (far cars and people came for a moment, user test 2026-12-19 02:51).
+/// They only write flags of the game's, all on at its start.
+const SWITCHES: [(u64, &[u64]); 2] = [(0xBEF1_70AE_2373_F20A, &[0, 1, 2, 3]), (0xC141_4CDE_1204_9AED, &[7])];
+static SWITCH_HANDLERS: OnceLock<[usize; SWITCHES.len()]> = OnceLock::new();
+
+/// The switches' calls due: `(index, on, type)`. Off: again each second, as the game's scripts use them too; on: once.
+fn switches_due(off: bool, told: bool, second: bool) -> Vec<(usize, u64, u64)> {
+    if !(off && (second || !told) || !off && told) {
+        return Vec::new();
+    }
+    SWITCHES.iter().enumerate().flat_map(|(i, (_, types))| types.iter().map(move |&t| (i, u64::from(!off), t))).collect()
+}
+
+/// Applies the switches, on the title's script thread, once the player is in the world: never while it loads (the
+/// join stayed on "Connecting", user test 2026-12-19 03:12; cause supposed). Only with everything off: which type stands for what is not known one by one.
+pub(crate) fn apply_switches(now_ms: u64, call: impl Fn(usize, &[u64])) {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    let (all, told) = (Feature::Traffic.bit() | Feature::Pedestrians.bit(), TOLD.load(Ordering::Relaxed));
+    let off = off() & all == all && viengine_hle::modules::vi_loading::in_world();
+    if !off && !told {
+        return;
+    }
+    let Some(handlers) = SWITCH_HANDLERS.get() else { return };
+    let second = now_ms.saturating_sub(SECOND.load(Ordering::Relaxed)) >= 1000;
+    if second {
+        SECOND.store(now_ms, Ordering::Relaxed);
+    }
+    for (i, on, kind) in switches_due(off, told, second) {
+        if handlers[i] != 0 {
+            call(handlers[i], &[on, kind]);
+        }
+    }
+    if off != told {
+        tracing::info!(off, "VIEngine features: the game's whole population switched at its source");
+    }
+    TOLD.store(off, Ordering::Relaxed);
 }
 
 /// The calls due: `(index, argument)`. `told` holds the features whose
@@ -332,6 +385,16 @@ mod tests {
         assert_eq!(with_rules(0, true, true), s | k);
         assert_eq!(with_rules(t | p, false, false), t | p | s | k);
         assert_eq!((due(s, 0, true).len(), due(k, 0, true).len()), (1, 2));
+    }
+
+    #[test]
+    fn the_whole_population_is_switched_off_each_second_and_on_once() {
+        assert!(switches_due(false, false, true).is_empty());
+        let off = switches_due(true, false, false);
+        assert_eq!((off.len(), off[0], off[4]), (5, (0, 0, 0), (1, 0, 7)));
+        assert!(switches_due(true, true, false).is_empty());
+        assert_eq!(switches_due(true, true, true).len(), 5);
+        assert!(switches_due(false, true, false).iter().all(|s| s.1 == 1));
     }
 
     #[test]

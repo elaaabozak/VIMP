@@ -141,6 +141,7 @@ fn find_features(image: &LoadedImage, hash:&str) {
     install_control_filter(bytes, base + first as usize);
     install_crash_watch(bytes, base + first as usize);
     install_lost_link_guard(image);
+    install_link_owner_guard(image);
     super::game_parts::install(image);
     super::population::install(image);
     super::scripts::install(image);
@@ -182,8 +183,8 @@ fn install_crash_watch(code: &[u8], start: usize) {
 // +8). The game clears that link and hands the object found by that id to the function at
 // LOST_LINK_RVA, without checking that the object still exists. When the object was deleted meanwhile
 // (multiplayer deletes game entities), the lookup gives null and the function reads null +0x40c.
-// The guard returns at once when it gets no object: there is nothing to unlink, and the game clears
-// the link right after the call anyway. Any real object goes on to the game's own code unchanged.
+// The guard returns when it gets no object; the game clears the link right after the call. But the
+// link then stays in its owner's list: see the owner guard below, which takes it out of there.
 const LOST_LINK_RVA: u32 = 0x0139_b390;
 /// The function's first bytes in this build: push rsi; push rdi; push rbx; sub rsp,0x20; lea rsi,[rcx+0x3f0].
 const LOST_LINK_START: [u8; 14] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0xB1, 0xF0, 0x03, 0x00, 0x00];
@@ -221,11 +222,180 @@ unsafe extern "system" fn lost_link_guard(object: *mut u8, link: *mut u8) {
             let scripts = super::study::scripts_text(&super::study::scripts_on_stack(std::ptr::addr_of!(here) as usize));
             tracing::info!(skips, scripts, "VIEngine natives: a script's link points to a deleted object; left to the game to clear (crash avoided)");
         }
+        let owner = DYING_OWNER.get();
+        if !owner.is_null() {
+            // SAFETY: the owner is being taken down on this thread, its list still there.
+            unsafe { unlink(owner, link) };
+        } else if !link.is_null() {
+            // SAFETY: the game hands its own link, whose owner's id is cleared only after this call.
+            let id = unsafe { link.add(LINK_OWNER).cast::<u32>().read_unaligned() };
+            let mut lost = LOST_LINKS.lock().unwrap_or_else(|e| e.into_inner());
+            if lost.len() >= 256 {
+                lost.remove(0);
+            }
+            lost.push((id, link as usize));
+        }
         return;
     }
+    // SAFETY: the game's own arguments.
+    unsafe { unlink(object, link) };
+}
+
+/// The game's own function: takes a link out of its owner's list, nothing when it is not there.
+///
+/// # Safety
+/// `owner` is a live owner of the game; `link` is only compared.
+unsafe fn unlink(owner: *mut u8, link: *mut u8) {
     // SAFETY: detour publishes the original trampoline before the guard runs; same arguments.
     let original: unsafe extern "system" fn(*mut u8, *mut u8) = unsafe { std::mem::transmute(LOST_LINK_ORIGINAL.load(Ordering::Acquire)) };
-    unsafe { original(object, link) };
+    unsafe { original(owner, link) };
+}
+
+// Cause of the freezes of 2026-12-19 (four out of four, each within two seconds of one lost link): the
+// function at OWNER_END_RVA takes an owner down, and repeats "clear the first link of my list" until the
+// list is empty. Clearing (LINK_CLEAR_RVA) does nothing for a link already cleared, and the guard above
+// had cleared one without taking it out of the list: the loop never ended, and the game's watchdog
+// stopped the game 30 s later. Now the links lost before are taken out first, and one that is still first
+// in the list once cleared is taken out by the game's own function.
+const OWNER_END_RVA: u32 = 0x029d_18b0;
+/// push r15; push r14; push rsi; push rdi; push rbx; sub rsp,0x30; mov rsi,rcx.
+const OWNER_END_START: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE];
+const LINK_CLEAR_RVA: u32 = 0x0139_b230;
+/// push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp,0x38.
+const LINK_CLEAR_START: [u8; 13] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38];
+/// The owner's id, in the owner and in a link.
+const OWNER_ID: usize = 0x348;
+const LINK_OWNER: usize = 8;
+static OWNER_END_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static LINK_CLEAR_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Links cleared but still in their owner's list: the owner's id and the link.
+static LOST_LINKS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// The owner this thread is taking down.
+    static DYING_OWNER: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn install_link_owner_guard(image: &LoadedImage) {
+    // The clearing first: it changes nothing by itself while no owner is marked.
+    for (rva, start, hook, original) in [
+        (LINK_CLEAR_RVA, &LINK_CLEAR_START[..], link_clear_guard as *const () as usize, &LINK_CLEAR_ORIGINAL),
+        (OWNER_END_RVA, &OWNER_END_START[..], owner_end_guard as *const () as usize, &OWNER_END_ORIGINAL),
+    ] {
+        let rva_text = format!("{rva:#x}");
+        let Ok(entry) = image.code_address(rva) else {
+            tracing::warn!(rva = %rva_text, "VIEngine natives: link owner guard unavailable: address outside the code");
+            return;
+        };
+        // SAFETY: code_address checked the address; the build hash was checked in install().
+        if unsafe { std::slice::from_raw_parts(entry as *const u8, start.len()) } != start {
+            tracing::warn!(rva = %rva_text, "VIEngine natives: link owner guard unavailable: unexpected code");
+            return;
+        }
+        let Some(bytes) = safe_prologue(entry) else {
+            tracing::warn!(rva = %rva_text, "VIEngine natives: link owner guard unavailable: unsupported entry");
+            return;
+        };
+        // SAFETY: the bytes were matched above; the title has not started; whole position-independent
+        // instructions only; the hooks have the functions' signature.
+        match unsafe { viengine_loader::detour(entry, &bytes, &[], hook, original) } {
+            Ok(_) => tracing::info!(rva = %rva_text, "VIEngine natives: link owner guard installed"),
+            Err(error) => {
+                tracing::warn!(?error, rva = %rva_text, "VIEngine natives: link owner guard unavailable");
+                return;
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn owner_end_guard(owner: *mut u8) {
+    // SAFETY: the game hands an owner that is still whole.
+    let id = unsafe { owner.add(OWNER_ID).cast::<u32>().read_unaligned() };
+    let lost: Vec<usize> = {
+        let mut all = LOST_LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = all.iter().filter(|l| l.0 == id).map(|l| l.1).collect();
+        all.retain(|l| l.0 != id);
+        mine
+    };
+    for &link in &lost {
+        // SAFETY: the owner is whole; the link is only compared, never read.
+        unsafe { unlink(owner, link as *mut u8) };
+    }
+    if !lost.is_empty() {
+        tracing::info!(links = lost.len(), "VIEngine natives: lost links taken out of their owner's list (freeze avoided)");
+    }
+    let before = DYING_OWNER.replace(owner);
+    // SAFETY: detour publishes the original trampoline before the guard runs; same argument.
+    let original: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(OWNER_END_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(owner) };
+    DYING_OWNER.set(before);
+}
+
+unsafe extern "system" fn link_clear_guard(link: *mut u8) {
+    let owner = DYING_OWNER.get();
+    // SAFETY: the game reads the same first field at once.
+    if !owner.is_null() && unsafe { link.cast::<u32>().read_unaligned() } == 0 {
+        // Cleared already: the game would return here, with the link still in the list.
+        // SAFETY: the owner is being taken down on this thread, its list still there.
+        unsafe { unlink(owner, link) };
+        return;
+    }
+    // SAFETY: detour publishes the original trampoline before the guard runs; same argument.
+    let original: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(LINK_CLEAR_ORIGINAL.load(Ordering::Acquire)) };
+    unsafe { original(link) };
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    // The game's functions in small: an owner whose list is a Rust one, kept aside by the test's thread.
+    thread_local! { static LIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    unsafe extern "system" fn game_unlink(_: *mut u8, link: *mut u8) {
+        LIST.with_borrow_mut(|l| {
+            if let Some(i) = l.iter().position(|&x| x == link as usize) {
+                l.swap_remove(i);
+            }
+        });
+    }
+    /// The owner is not found any more by its id, as in the freezes.
+    unsafe extern "system" fn game_clear(link: *mut u8) {
+        let cells = link.cast::<u32>();
+        unsafe {
+            if *cells == 0 {
+                return;
+            }
+            *cells = 0;
+            lost_link_guard(std::ptr::null_mut(), link);
+            *cells.add(2) = 0;
+        }
+    }
+    unsafe extern "system" fn game_end(_: *mut u8) {
+        for _ in 0..100 {
+            let Some(first) = LIST.with_borrow(|l| l.first().copied()) else { return };
+            unsafe { link_clear_guard(first as *mut u8) };
+        }
+        panic!("the list never empties: the freeze");
+    }
+
+    #[test]
+    fn an_owner_s_end_always_empties_its_list() {
+        LOST_LINK_ORIGINAL.store(game_unlink as *const () as usize, Ordering::Release);
+        LINK_CLEAR_ORIGINAL.store(game_clear as *const () as usize, Ordering::Release);
+        OWNER_END_ORIGINAL.store(game_end as *const () as usize, Ordering::Release);
+        let mut owner = vec![0u32; 0x400 / 4];
+        owner[OWNER_ID / 4] = 77;
+        // Set, cleared before by someone else, and lost by the guard while its owner was not found.
+        let mut links = [[5u32, 0, 77], [0, 0, 77], [6, 0, 77]];
+        let at: Vec<usize> = links.iter_mut().map(|l| l.as_mut_ptr() as usize).collect();
+        LIST.set(at.clone());
+        unsafe { link_clear_guard(at[2] as *mut u8) };
+        assert_eq!(LIST.with_borrow(Vec::len), 3, "lost: cleared, still listed");
+        assert!(LOST_LINKS.lock().unwrap().contains(&(77, at[2])));
+        unsafe { owner_end_guard(owner.as_mut_ptr().cast()) };
+        assert!(LIST.with_borrow(Vec::is_empty));
+        assert!(LOST_LINKS.lock().unwrap().iter().all(|l| l.0 != 77));
+        assert!(DYING_OWNER.get().is_null());
+    }
 }
 
 /// The argument cells of a native call (eight at most), from the context the VM gave it.
@@ -406,6 +576,13 @@ fn capture_on_script_thread() {
 
     let now = START.elapsed().as_millis() as u64;
     super::netdebug::game_frame(now);
+    static LAST_SWITCHES_MS: AtomicU64 = AtomicU64::new(0);
+    if now.saturating_sub(LAST_SWITCHES_MS.load(Ordering::Relaxed)) >= 100 {
+        LAST_SWITCHES_MS.store(now, Ordering::Relaxed);
+        super::features::apply_switches(now, |handler, arguments| {
+            let _ = call_native(handler, arguments);
+        });
+    }
     // Several times a frame would say the same; less often would miss one.
     if now.saturating_sub(LAST_APPLIED_MS.load(Ordering::Relaxed)) >= APPLY_INTERVAL_MS
         && super::local_player_position().is_some()
@@ -432,6 +609,9 @@ fn capture_on_script_thread() {
     // minimap) moved in 50 ms steps before (user test 2026-12-18: "very slow, jerky minimap").
     let sample = local_player_position_from_natives();
     let position=sample.map(|s|s.0);
+    if let Some(at) = position {
+        super::minimap::note([at.x, at.y]);
+    }
     let weapon = viengine_hle::vehicle::equipped_weapon_hash();
     let seat = viengine_hle::vehicle::seat();
     // Flight each game frame: in 50 ms steps it jerked (user test 2026-12-18).
@@ -577,7 +757,7 @@ unsafe extern "system" fn time_scale(ctx: *mut NativeContext) {
 // "block the native", never a key). Found with the native study (VI_NATIVE_STUDY=1): the first native
 // the game called, once, when the part opened. While the rule is off the native does nothing and
 // returns 0. Its rule allowed, the game's own handler runs unchanged.
-const BLOCKS: [(u64, &'static str); 34] = [
+const BLOCKS: [(u64, &'static str); 39] = [
     (0xB495_7DE3_3325_19CD, "pedestrians"), // TASK_USE_SCENARIO_POINT (void)
     // The set that stopped the WAiNKit, the companion and the focus in the user's test of 2026-12-18 (11:56,
     // 12:11, given then by an environment variable). Built in: the server's rule alone says no, nothing to
@@ -621,6 +801,17 @@ const BLOCKS: [(u64, &'static str); 34] = [
     // CAN_START_ITEM_INTERACTION -> yes/no, asked for each line of a soda machine's list (user test 2026-12-18
     // 21:17): should that list still open, nothing in it can be bought, and "back" still leaves it.
     (0x09D9_3418_D2E6_43B2, "interactions"),
+    // _SET_ENTITY_INTERACTION_ENABLED: a pump, a machine, a till never turned on (user test 2026-12-19 04:07).
+    (TOLD_NO[2].0, "interactions"),
+    // _REGISTER_ENTITY_INTERACTION (the till, 04:14, a shop's jukebox, 04:20) and _REGISTER_STANDALONE_INTERACTION -> a number, 0 when the game
+    // cannot (read in their handlers; its scripts carry 0 around, seen in the log).
+    (0x4324_8C36_1426_8FBD, "interactions"),
+    // The second is also asked for as a hideout's menu opens (its places, its vehicles; user test 2026-12-19 04:18).
+    (0x8035_4D9F_D1E3_C19F, "interactions"),
+    (CONVERSATION, "voices"),
+    // The siren of a car the game's main script drives near the player (supposed: on at 04:19:33, off at 04:20:07,
+    // user test 2026-12-19 04:19:30). Read in its handler: nothing returned.
+    (TOLD_NO[3].0, "police"),
     // Photo, render target and outfit queries are unrelated to menu activation.
     // Not here any more: 0xE903678CC2989C3D (character_switch). The game calls it on opening its pause too;
     // stopped, the pause and VIMP's own menu broke (user test 2026-12-18 12:03). The characters' wheel is now
@@ -633,8 +824,14 @@ const BLOCKS: [(u64, &'static str); 34] = [
 /// _UI_PROMPT_SET_ENABLED and _UI_PROMPT_SET_VISIBLE (prompt, bool): not skipped but told "no", so a prompt
 /// shown before the rule came goes as well.
 const PROMPT_SHOWN: [u64; 2] = [0xC59C_F2DE_75F0_4B2F, 0x021F_8A11_8EDE_A533];
+/// Natives that turn something on or off, and which of their arguments says so: told "off" while their rule is.
+const TOLD_NO: [(u64, usize); 4] = [(PROMPT_SHOWN[0], 1), (PROMPT_SHOWN[1], 1), (0x7B6D_151A_C33A_A2EA, 3), (0x1B91_07B9_A2DD_FF65, 2)];
+/// _PLAY_SCRIPTED_CONVERSATION (conversation) -> a state: the street scenes' voices, still heard once their
+/// characters were gone (user test 2026-12-19 04:11). Stopped, it answers what the game does for one it does not have.
+const CONVERSATION: u64 = 0x8B83_97A4_EF56_FD70;
+const NO_CONVERSATION: u64 = 5;
 const SLOTS: usize = BLOCKS.len();
-const BLOCKERS: [NativeHandler; SLOTS] = [blocked::<0>, blocked::<1>, blocked::<2>, blocked::<3>, blocked::<4>, blocked::<5>, blocked::<6>, blocked::<7>, blocked::<8>, blocked::<9>, blocked::<10>, blocked::<11>, blocked::<12>, blocked::<13>, blocked::<14>, blocked::<15>, blocked::<16>, blocked::<17>, blocked::<18>, blocked::<19>, blocked::<20>, blocked::<21>, blocked::<22>, blocked::<23>, blocked::<24>, blocked::<25>, blocked::<26>, blocked::<27>, blocked::<28>, blocked::<29>, blocked::<30>, blocked::<31>, blocked::<32>, blocked::<33>];
+const BLOCKERS: [NativeHandler; SLOTS] = [blocked::<0>, blocked::<1>, blocked::<2>, blocked::<3>, blocked::<4>, blocked::<5>, blocked::<6>, blocked::<7>, blocked::<8>, blocked::<9>, blocked::<10>, blocked::<11>, blocked::<12>, blocked::<13>, blocked::<14>, blocked::<15>, blocked::<16>, blocked::<17>, blocked::<18>, blocked::<19>, blocked::<20>, blocked::<21>, blocked::<22>, blocked::<23>, blocked::<24>, blocked::<25>, blocked::<26>, blocked::<27>, blocked::<28>, blocked::<29>, blocked::<30>, blocked::<31>, blocked::<32>, blocked::<33>, blocked::<34>, blocked::<35>, blocked::<36>, blocked::<37>, blocked::<38>];
 /// The native and rule of each slot, set before the title starts.
 static BLOCK_TABLE: std::sync::OnceLock<Vec<(u64, &'static str)>> = std::sync::OnceLock::new();
 static BLOCK_ORIGINAL: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
@@ -779,19 +976,25 @@ unsafe extern "system" fn blocked<const I: usize>(ctx: *mut NativeContext) {
     // The scenario task: with the pedestrians off, or the street scenes (not the story's own, in co-op).
     let off = if rule == "pedestrians" {
         super::features::server_cleared().0 || (super::features::scenes_cleared().0 && !super::rules::coop())
+    } else if rule == "police" {
+        super::features::police_off() && !super::rules::coop()
+    } else if rule == "voices" {
+        super::features::scenes_cleared().0 && !super::rules::coop()
     } else if matches!(rule, "interactions" | "game_map") && !viengine_hle::modules::vi_loading::in_world() {
         false // the game's own loading is left alone: it may need an answer
     } else { super::rules::allowed(rule) == Some(false) };
-    let shown = PROMPT_SHOWN.contains(&hash);
-    if off && shown && !ctx.is_null() && unsafe { (*ctx).argc } >= 2 && !unsafe { (*ctx).args }.is_null() {
-        // SAFETY: the VM supplies the context and its two argument cells; the call goes on below.
-        unsafe { (*ctx).args.add(1).write_unaligned(0) };
-    } else if off && !shown && !ctx.is_null() {
+    let told = TOLD_NO.iter().find(|t| t.0 == hash).map(|t| t.1);
+    if off && let Some(which) = told {
+        if !ctx.is_null() && unsafe { (*ctx).argc } as usize > which && !unsafe { (*ctx).args }.is_null() {
+            // SAFETY: the VM supplies the context and its argument cells, more than `which`; the call goes on below.
+            unsafe { (*ctx).args.add(which).write_unaligned(0) };
+        }
+    } else if off && !ctx.is_null() {
         if rule == "pedestrians" { return; }
         // SAFETY: the VM supplies the context; a null result cell is left alone.
         let result = unsafe { (*ctx).ret };
         if !result.is_null() {
-            unsafe { result.write_unaligned(0) };
+            unsafe { result.write_unaligned(if hash == CONVERSATION { NO_CONVERSATION } else { 0 }) };
         }
         if BLOCK_TOLD[I].fetch_add(1, Ordering::Relaxed) < BLOCK_TELL {
             // The scripts on this call's stack: the one asking for the part is among them, to stop it

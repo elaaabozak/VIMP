@@ -696,12 +696,40 @@ local function drawMini(force)
     miniLast = used
 end
 
+-- The minimap is drawn by the engine (SetEngineMinimap), for every picture shown: from here it could only move at the
+-- scripts' rate, in jerks. It is told the place, the icons and the GPS point when they change. drawMini above stays
+-- for a server without the tiles in its files (the picture, or tiles asked for one by one).
+local engineKey, engineOn
+local function engineMini()
+    if not SetEngineMinimap or not miniView.x or not levels then return false end
+    local ids = {}
+    for id in pairs(hidden) do ids[#ids + 1] = id end
+    table.sort(ids)
+    local o = { x = miniView.x, y = miniView.y, w = miniView.w, h = miniView.h, zoom = Config.MinimapZoom or 1,
+        blips = Config.ShowBlips and blips or {}, destination = destination, players = Config.ShowPlayers ~= false, hidden = ids,
+        headingSign = Config.MinimapHeadingSign or -1, footOffset = Config.MinimapHeadingOffset or 0, carOffset = Config.MinimapCarHeadingOffset or 0 }
+    local key = { o.x, o.y, o.w, o.h, destination and destination.x or '', destination and destination.y or '', table.concat(ids, ' ') }
+    for _, b in ipairs(o.blips) do key[#key + 1] = tostring(b.x) .. ' ' .. tostring(b.y) end
+    key = table.concat(key, '|')
+    if key ~= engineKey then
+        engineKey = key
+        engineOn = SetEngineMinimap(o)
+        if engineOn then miniClear() end
+    end
+    return engineOn
+end
+-- server.cfg: vimp_minimap = off, no minimap here at all.
+local function miniAllowed()
+    local ok, on = pcall(IsServerRuleEnabled, 'vimp_minimap')
+    return not ok or on
+end
+
 AddEventHandler('VIMP:minimapArea', function(x, y, w, h)
     if Config.Minimap == false or type(x) ~= 'number' then return end
     local changed = miniView.x ~= x or miniView.y ~= y or miniView.w ~= w or miniView.h ~= h
     if changed and miniView.x then miniClear() end
     miniView.x, miniView.y, miniView.w, miniView.h = x, y, w, h
-    if changed then drawMini(true) end
+    if changed and miniAllowed() and not engineMini() then drawMini(true) end
 end)
 
 CreateThread(function()
@@ -709,15 +737,26 @@ CreateThread(function()
     if Config.Minimap == false then return end
     TriggerEvent('VIMPBlips:request')   -- the server's icons, on the minimap too
     local said = 0
+    local shown = true
     while true do
-        Wait(0)   -- every frame: the minimap follows the player and turns with them in real time
+        local on = miniAllowed()
         local now = GetGameTimer()
-        if now - said > 4000 then
-            said = now
-            TriggerEvent('VIMPMaps:minimap', true)   -- VIMPHealth makes room in its card
-            if Config.HideGameRadar ~= false and DisplayRadar then DisplayRadar(false) end
+        if on ~= shown or said == 0 or now - said > 4000 then
+            if shown and not on then
+                if SetEngineMinimap then SetEngineMinimap(nil) end
+                engineKey = nil
+                miniClear()
+            end
+            said, shown = now, on
+            TriggerEvent('VIMPMaps:minimap', on)   -- VIMPHealth makes room in its card
+            if Config.HideGameRadar ~= false and DisplayRadar then DisplayRadar(not on) end
         end
-        if not IsPauseMenuOpen() then drawMini(false) end
+        if on and not engineMini() then
+            if not IsPauseMenuOpen() then drawMini(false) end
+            Wait(0)   -- drawn from here: every frame
+        else
+            Wait(100)
+        end
     end
 end)
 

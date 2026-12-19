@@ -34,9 +34,10 @@ const INTERACTIONS: u32 = 131072;
 const SCENARIOS: u32 = 262144;
 const PARKED_VEHICLES: u32 = 524288;
 const SPEECH: u32 = 1048576;
+const VIMP_MINIMAP: u32 = 2097152;
 /// Every rule this game knows (`replication::Rule`).
-const KNOWN: u32 = 2097151;
-const NAMES: [(&str, u32); 21] = [
+const KNOWN: u32 = 4194303;
+const NAMES: [(&str, u32); 22] = [
     ("pvp", 1),
     ("vehicle_theft", THEFT),
     ("loot", LOOT),
@@ -59,6 +60,8 @@ const NAMES: [(&str, u32); 21] = [
     ("scenarios", SCENARIOS),
     ("parked_vehicles", PARKED_VEHICLES),
     ("speech", SPEECH),
+    // Held by minimap.rs.
+    ("vimp_minimap", VIMP_MINIMAP),
 ];
 
 /// The game's commands each rule disables, by the hash of their name (`input_...`, all found in the title's
@@ -107,7 +110,12 @@ pub(super) fn receive(fields: &[&str]) {
     match fields[0] {
         "RULES" => {
             viengine_hle::modules::gameinput::suppress_focus_chord(value & SLOW_MOTION == 0);
-            viengine_hle::modules::gameinput::story_buttons_off(value & PHONE == 0, value & COMPANION == 0, value & GAME_MAP == 0);
+            viengine_hle::modules::gameinput::story_buttons_off(
+                value & PHONE == 0,
+                value & COMPANION == 0,
+                value & GAME_MAP == 0,
+                value & INTERACTIONS == 0,
+            );
             RULES.store(value & KNOWN, Ordering::Relaxed);
         }
         "EJECT" => EJECTED.store(value.saturating_add(1), Ordering::Relaxed),
@@ -121,7 +129,7 @@ pub(super) fn transport_lost() {
 }
 pub(super) fn session_ended() {
     viengine_hle::modules::gameinput::suppress_focus_chord(false);
-    viengine_hle::modules::gameinput::story_buttons_off(false, false, false);
+    viengine_hle::modules::gameinput::story_buttons_off(false, false, false, false);
     world_mode(true);
     RULES.store(UNKNOWN, Ordering::Relaxed);
     CAR_HEADING.store(u32::MAX, Ordering::Relaxed);
@@ -149,6 +157,12 @@ pub(super) fn allowed(name: &str) -> Option<bool> {
 
 // No key of the game is held back here (user, 2026-12-17): a server's own key mappings must keep
 // working. The game's parts a rule turns off are stopped in the engine, at their native.
+
+/// Numbers of the game's flags on a character, from the title's table (build 1.0.2.1) by the hash of their name.
+/// The names of the last two were found by trying words against those hashes: likely, not proven.
+const CAN_ATTACK_FRIENDLY: u64 = 33; // PCF_CanAttackFriendly
+const SHOP_SPEED_RESTRICTIONS: u64 = 507; // PCF_EnableShopSpeedRestrictions
+const CAN_SPRINT_IN_INTERIOR: u64 = 535; // PCF_CanSprintInInterior
 
 /// How often the talking face is started again. Its length is not known.
 const LIPS_MS: u64 = 1500;
@@ -240,8 +254,14 @@ impl Held {
         super::game_locks::character_switch(rules & CHARACTER_SWITCH != 0 || super::characters::body::changing());
         self.theft(g, world, me, rules & THEFT != 0, now);
         // The game's friendly fire stops punches on anyone (story scripts set it): off every frame,
-        // PCF_CanAttackFriendly (name hash 0x20C49C00).
-        g.call(N::ConfigFlag, &[me.ped[0], me.ped[1], 0x20C4_9C00, 1]);
+        // PCF_CanAttackFriendly. The native takes the flag's number, not its name's hash (read in its handler:
+        // above 0x45B it does nothing); the numbers are in the title's own table of flags (name hash, number).
+        g.call(N::ConfigFlag, &[me.ped[0], me.ped[1], CAN_ATTACK_FRIENDLY, 1]);
+        // The shops' slow walk, where nothing can be bought (user test 2026-12-19 04:21: no sprint in a shop).
+        if rules & INTERACTIONS == 0 {
+            g.call(N::ConfigFlag, &[me.ped[0], me.ped[1], SHOP_SPEED_RESTRICTIONS, 0]);
+            g.call(N::ConfigFlag, &[me.ped[0], me.ped[1], CAN_SPRINT_IN_INTERIOR, 1]);
+        }
         if rules & INTERACTIONS == 0 && viengine_hle::modules::vi_loading::in_world() && past(self.offered, now, 250) {
             self.offered = Some(now);
             nothing_offered(g, me);
@@ -385,6 +405,9 @@ impl Held {
     }
 }
 
+/// The first object whose interaction was turned off was written in the log.
+static TURNED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `interactions = off`: the objects in reach offer nothing to take or use. A shop's till showed "Money" with
 /// the prompt of a thing to loot, which no script draws (user test 2026-12-18 21:12).
 fn nothing_offered(g: &mut impl Game, me: Surroundings) {
@@ -393,6 +416,20 @@ fn nothing_offered(g: &mut impl Game, me: Surroundings) {
         if g.alive(object) {
             g.call(N::FullyLooted, &[object[0], object[1], 1]);
             g.call(N::PreventInteraction, &[object[0], object[1], 1]);
+            // Station pumps and drinks machines still worked (user test 2026-12-19 04:07): what the game's scripts
+            // set on them, each of their four places turned off, and the player's own list of blocked things.
+            for slot in 0..4 {
+                if g.truth(N::InteractionOn, &[object[0], object[1], slot]) {
+                    g.call(N::SetInteraction, &[object[0], object[1], slot, 0, 0]);
+                    if !TURNED_OFF.swap(true, Ordering::Relaxed) {
+                        tracing::info!(object = format_args!("{:x} {:x}", object[0], object[1]), slot, "VIMP rules: an object's interaction is turned off");
+                    }
+                }
+            }
+            g.call(N::BlockObject, &[object[0], object[1], 1]);
+            if g.has(N::IsBlocked) && !g.truth(N::IsBlocked, &[0, object[0], object[1]]) {
+                g.call(N::BlockForPlayer, &[0, object[0], object[1], 1]);
+            }
         }
     }
 }
@@ -438,6 +475,22 @@ mod tests {
     }
     /// The game's own parts all left on, as a server that says nothing of them.
     const GAME_AS_IS: u32 = MONEY | RADIO | PHONE | COMPANION | CHARACTER_SWITCH | WEAPON_WHEEL | EMOTES | MINIMAP | GAME_HUD | HIGHLIGHT | GAME_MAP | INTERACTIONS;
+
+    #[test]
+    fn shops_do_not_slow_the_player_where_interactions_are_off() {
+        let _alone = alone();
+        let sprint = |rules| {
+            let mut g = Fake::default();
+            g.add(PED[1], [0.; 3]);
+            Held::default().tick(&mut g, &World::default(), me(), rules, Instant::now());
+            // Above 0x45B the game's native does nothing.
+            assert!(g.calls.iter().all(|(n, a)| *n != N::ConfigFlag || a[2] <= 0x45B));
+            g.calls.contains(&(N::ConfigFlag, vec![PED[0], PED[1], SHOP_SPEED_RESTRICTIONS, 0]))
+                && g.calls.contains(&(N::ConfigFlag, vec![PED[0], PED[1], CAN_SPRINT_IN_INTERIOR, 1]))
+        };
+        assert!(sprint(KNOWN & !INTERACTIONS));
+        assert!(!sprint(KNOWN));
+    }
 
     #[test]
     fn only_phone_commands_are_disabled_and_money_is_not_rewritten() {

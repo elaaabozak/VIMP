@@ -600,6 +600,17 @@ fn parked_damage_waits_for_the_matching_key_and_applies_once() {
 }
 
 #[test]
+fn a_standing_vehicle_is_not_given_a_dying_engine() {
+    let mut g = Fake::default();
+    let car = g.add(2, [0.; 3]);
+    assert_eq!(standing_damage(&mut g, car, [0, 0, 1, 0, 176, 15]), [0, 0, 1, 0, 176, 50]);
+    assert_eq!(standing_damage(&mut g, car, [0, 0, 1, 0, 176, 200]), [0, 0, 1, 0, 176, 200]);
+    // Burning here already: not put out.
+    g.entities.get_mut(&2).unwrap().damage[5] = 5;
+    assert_eq!(standing_damage(&mut g, car, [0, 0, 1, 0, 176, 15])[5], 5);
+}
+
+#[test]
 fn damage_goes_both_ways_and_is_repaired() {
     let mut g = Fake::default();
     g.submit(CAR_MODEL, [0.; 3], 0.);
@@ -778,6 +789,44 @@ fn messages_of_the_server() {
     world.tick(&mut g, [None, None], [0.; 3], t + ms(7100));
     assert!(world.parked.is_empty() && !g.entities.contains_key(&1002));
     assert!(!get("POS\t1"));
+}
+
+#[test]
+fn a_lost_connection_changes_nothing_here() {
+    let _alone = alone();
+    let (mut g, mut world) = (Fake::default(), World::default());
+    let get = |line: &str| receive(&line.split('\t').collect::<Vec<_>>());
+    let t = Instant::now();
+    // 41 stays, 42 was moved by another, 43 was cleared, 44 is driven, 45 was left during the cut.
+    for (id, x) in [(41, 10.), (42, 20.), (43, 30.), (44, 40.), (45, 50.)] {
+        let car = g.add(id, [x, 0., 5.]);
+        world.keys.insert(car, id as u32);
+        if id != 44 {
+            let told = (id != 45).then_some(([x, 0., 5.], [0.; 3]));
+            world.parked.push(Parked { car, model: CAR_MODEL, settled: true, asked: None, told });
+        }
+    }
+    let own = [Some(h(44)), Some(h(45))];
+    world.driven = own[0];
+    connection_lost();
+    world.tick(&mut g, own, [0.; 3], t);
+    assert_eq!((world.parked.len(), world.keys.len()), (4, 5), "nothing goes during the cut");
+    for (id, x) in [(41, 10.), (42, 26.), (44, 35.), (45, 90.)] {
+        get(&format!("VEH\t2\t{CAR_MODEL}\t{x}\t0\t5\t1.5\t{id}"));
+    }
+    synced();
+    for i in 1..200 {
+        world.tick(&mut g, own, [0.; 3], t + ms(i * 16));
+    }
+    let has = |world: &World, id: u64| world.parked.iter().any(|p| p.car == h(id));
+    assert!(has(&world, 41) && has(&world, 42) && has(&world, 45) && !has(&world, 43));
+    assert!(!g.entities.contains_key(&43), "cleared meanwhile");
+    assert_eq!(world.keys.get(&h(44)), Some(&44), "the vehicle driven keeps its key");
+    assert_eq!((g.entities[&41].at[0], g.entities[&42].at[0], g.entities[&44].at[0]), (10., 26., 40.));
+    assert_eq!(g.entities[&45].at[0], 50., "left where this player left it");
+    assert_eq!(g.next, 0, "none was made twice");
+    session_ended();
+    world.tick(&mut g, [None, None], [0.; 3], t + ms(9000));
 }
 
 #[test]
@@ -1056,7 +1105,7 @@ fn what_is_hidden_is_silent_until_it_is_given_back() {
     let mut sweep = Sweep::default();
     sweep.hide(&mut g, h(2), true);
     assert!(g.calls.contains(&(N::EngineOn, vec![1, 2, 0, 1, 1])));
-    assert!(g.calls.contains(&(N::MuteSirens, vec![1, 2, 1])) && g.calls.contains(&(N::SirenSet, vec![1, 2, 0])));
+    assert!(g.calls.contains(&(N::MuteSirens, vec![1, 2, 1])) && g.calls.contains(&(N::SirenSet, vec![1, 2, 0])) && g.calls.contains(&(N::SpecialLights, vec![1, 2, 0])));
     sweep.hold(&mut g, (true, true), |_| true);
     assert!(g.calls.contains(&(N::MuteSirens, vec![1, 2, 0])));
     assert!(g.calls.contains(&(N::EngineOn, vec![1, 2, 0, 1, 0])));

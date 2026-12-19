@@ -17,7 +17,7 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn enqueue(op: &str, arg: &str) -> bool {
-    if API.get().is_none() || super::super::network::local_player_id().is_none() {
+    if API.get().is_none() || super::super::network::player_id().is_none() {
         return false;
     }
     let mut q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -66,7 +66,7 @@ pub(crate) fn tick(sample: Option<(PlayerPosition, [u64; 2])>, seat: Seat) {
     let Ok(mut q) = REQUESTS.try_lock() else {
         return;
     };
-    if !matches!(seat, Seat::None) || super::super::network::local_player_id().is_none() {
+    if !matches!(seat, Seat::None) || super::super::network::player_id().is_none() {
         q.position = None;
         q.heading = None;
         q.vehicle = None;

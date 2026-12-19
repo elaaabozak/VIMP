@@ -293,6 +293,31 @@ pub(super) fn drive() -> Option<String> {
     v.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(1)).map(|(_, text)| text.clone())
 }
 
+/// This player's heading and the model of the vehicle they are in (0 on foot), read as the [`vitals`] are. The
+/// minimap on foot and VIMPGuard each second waited for the game for these, 120 to 250 ms with every script
+/// held (logs of 2026-12-19).
+static OWN: Mutex<Option<(Instant, f32, u64)>> = Mutex::new(None);
+
+pub(super) fn own_heading() -> Option<f32> {
+    own().map(|o| o.1)
+}
+pub(super) fn own_vehicle_model() -> Option<u64> {
+    own().map(|o| o.2)
+}
+fn own() -> Option<(Instant, f32, u64)> {
+    (*OWN.lock().unwrap_or_else(|e| e.into_inner())).filter(|(at, ..)| at.elapsed() < Duration::from_secs(1))
+}
+
+fn read_own(g: &mut impl Game, me: Surroundings, now: Instant) {
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if own.is_some_and(|(at, ..)| now.saturating_duration_since(at) < Duration::from_millis(12)) {
+        return;
+    }
+    let Some(heading) = g.float(N::Heading, &me.ped) else { return };
+    let model = me.car.and_then(|car| g.call(N::Model, &car)).map_or(0, |c| c[0]);
+    *own = Some((now, heading, model));
+}
+
 /// On the game's thread: the reads of [`drive`].
 fn read_drive(g: &mut impl Game, me: Surroundings) {
     let text = me.car.and_then(|car| {
@@ -448,6 +473,8 @@ struct Hand {
     hidden: BTreeSet<Handle>,
     shown_again: Vec<Handle>,
     looked: Option<Instant>,
+    /// The last character of this player seen alive: a new one reads 0 health for a moment, which is no death.
+    seen_alive: Option<Handle>,
 }
 thread_local! {
     static HAND: RefCell<Hand> = RefCell::default();
@@ -565,7 +592,7 @@ impl Hand {
         match whole(v)? {
             n @ 1..FIRST => {
                 let id = (n - 1) as u32;
-                if network::local_player_id() == Some(id) { Some(me.ped).filter(|p| p[0] != 0) } else { world.character(id) }
+                if network::player_id() == Some(id) { Some(me.ped).filter(|p| p[0] != 0) } else { world.character(id) }
             }
             n => self.names.of.get(&n).copied(),
         }
@@ -575,7 +602,7 @@ impl Hand {
             return 0;
         }
         if e == me.ped {
-            return network::local_player_id().map_or(0, |id| i64::from(id) + 1);
+            return network::player_id().map_or(0, |id| i64::from(id) + 1);
         }
         world.player_of(e).map_or_else(|| self.names.give(e), |id| i64::from(id) + 1)
     }
@@ -657,6 +684,7 @@ impl Hand {
                 g.call(N::BlockControl, &[0, u64::from(hash(control)), 1]);
             }
         }
+        read_own(g, me, now);
         if !past(self.looked, now, 100) {
             return;
         }
@@ -672,6 +700,11 @@ impl Hand {
         // Where the scripts say, else where the server makes its players appear.
         let to = self.respawn.at.or_else(network::server_spawn);
         let dead = g.truth(N::Dead, &me.ped) || g.int(N::Health, &me.ped).is_some_and(|hp| hp <= 0);
+        if !dead {
+            self.seen_alive = Some(me.ped);
+        } else if self.seen_alive.is_some_and(|ped| ped != me.ped) {
+            return;
+        }
         if self.respawn.hold && !dead {
             self.respawn.dead = true;
             if past(Some(*self.respawn.alive.get_or_insert(now)), now, 700) {
@@ -1092,6 +1125,29 @@ mod tests {
         g.entities.get_mut(&1).unwrap().at = [500., 600., 7.];
         hand.each_frame(&mut g, me, t + Duration::from_millis(6000));
         assert_eq!(g.entities[&1].at, [500., 600., 7.]);
+    }
+
+    #[test]
+    fn a_change_of_character_is_no_death() {
+        let mut g = Fake::default();
+        g.add(1, [1., 2., 3.]);
+        let second = g.add(2, [1., 2., 3.]);
+        let (old, new) = (Surroundings { ped: PED, ..Surroundings::default() }, Surroundings { ped: second, ..Surroundings::default() });
+        let (mut hand, mut world, t) = (Hand::default(), World::default(), Instant::now());
+        hand.run(&mut g, &mut world, old, &mut |_, _| None, "respawn", &["50 60 7", "1.5"]).unwrap();
+        g.entities.get_mut(&1).unwrap().health = 200;
+        hand.each_frame(&mut g, old, t);
+        for (ms, health) in [(200, 0), (400, 0), (600, 200), (1500, 200), (3000, 200)] {
+            g.entities.get_mut(&2).unwrap().health = health;
+            hand.each_frame(&mut g, new, t + Duration::from_millis(ms));
+        }
+        assert_eq!(g.entities[&2].at, [1., 2., 3.]);
+        // A real death of the new one still brings it back to the point.
+        for (ms, health) in [(4000, 0), (4200, 200), (5200, 200)] {
+            g.entities.get_mut(&2).unwrap().health = health;
+            hand.each_frame(&mut g, new, t + Duration::from_millis(ms));
+        }
+        assert_eq!(g.entities[&2].at, [50., 60., 8.]);
     }
 
     #[test]

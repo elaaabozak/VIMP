@@ -123,6 +123,32 @@ pub enum RemoteUpdate {
     Event(crate::multiplayer::sync::SyncEvent),
 }
 
+/// The connection is lost and waited for: everything stays as it is until the server has told it all again (`SYNCED`).
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// Our id in this session, also while a lost connection is waited for: the same player comes back.
+pub(super) fn player_id() -> Option<u32> {
+    (LOCAL_PLAYER_ID_VALID.load(Ordering::Acquire) || LOST.load(Ordering::Acquire)).then(|| LOCAL_PLAYER_ID.load(Ordering::Relaxed))
+}
+
+/// The server told everything again after a lost connection: what it did not tell is gone.
+fn synced(told: &std::collections::HashMap<u32, u32>) {
+    if !LOST.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let left: Vec<u32> = REMOTE_HISTORY
+        .get()
+        .and_then(|h| h.lock().ok())
+        .map(|h| h.keys().copied().filter(|id| !told.contains_key(id)).collect())
+        .unwrap_or_default();
+    tracing::info!(players_left = left.len(), "VIEngine network: back in the session, nothing was reset");
+    for player_id in left {
+        publish_remote(RemoteUpdate::PlayerLeft { player_id });
+    }
+    super::resources::synced();
+    super::replica::synced();
+}
+
 /// Our id on the server, once it took us in.
 pub(crate) fn local_player_id() -> Option<u32> {
     LOCAL_PLAYER_ID_VALID
@@ -312,7 +338,11 @@ fn sample_at(
     samples: &VecDeque<(Instant, RemotePlayerSnapshot)>,
     now: Instant,
 ) -> Option<RemotePlayerSnapshot> {
-    if now.saturating_duration_since(samples.back()?.0) > Duration::from_secs(5) {
+    // While a lost connection is waited for, the others stay where they were (one may be at the wheel of the
+    // vehicle this player sits in).
+    let lost = LOST.load(Ordering::Acquire);
+    let age = now.saturating_duration_since(samples.back()?.0);
+    if age > if lost { LOST_WAIT + Duration::from_secs(5) } else { Duration::from_secs(5) } {
         return None;
     }
     let first = samples.front()?;
@@ -346,6 +376,10 @@ fn sample_at(
         for axis in 0..3 {
             state.position[axis] += velocity[axis] * seconds;
         }
+    }
+    if lost && age > Duration::from_secs(1) {
+        state.velocity = state.velocity.map(|_| [0.; 3]);
+        state.speed = 0.;
     }
     Some(state)
 }
@@ -808,8 +842,9 @@ fn show_lost(why: &str, left: u64, retrying: bool) {
     put("shade", 10000, Kind::Rect { radius: 0.0 }, [0.,0.,1.,1.], [6,7,18,159], Look::default());
     put("card", 10001, Kind::Rect { radius: 0.022 }, panel, [19,26,41,252],
         Look { to: Some([36,26,46,252]), ..Look::default() });
+    // No `soft` with `line`: a glow fills the whole box (a mauve block half the screen wide, user 2026-12-19).
     put("rim", 10002, Kind::Rect { radius: 0.022 }, panel, cyan,
-        Look { to: Some(pink), line: 0.003, soft: 0.012, ..Look::default() });
+        Look { to: Some(pink), line: 0.003, ..Look::default() });
     let text = |id, y, text: String, size, title, colour| {
         put(id, 10003, Kind::Text { text, size, bold: title, align: Align::Center },
             [0.278,y,0.444,0.056], colour, Look { title, middle: true, ..Look::default() });
@@ -866,16 +901,28 @@ fn network_loop(config: Config, stop: Arc<AtomicBool>) {
                 let result = connected_loop(&config, &mut stream, &mut secure, pending, &stop);
                 BOT_SESSION.store(false,Ordering::Release);
                 ADMIN.store(false,Ordering::Release);
+                // Lost for a moment, nothing is reset: the return point, the menu's choices, the vehicles and the
+                // others stay, and the server tells everything again (user, 2026-12-19). Sent away: all goes.
+                let away = SENT_AWAY.load(Ordering::Acquire);
+                LOST.store(!away && LOCAL_PLAYER_ID_VALID.load(Ordering::Acquire) || !away && LOST.load(Ordering::Acquire), Ordering::Release);
                 LOCAL_PLAYER_ID_VALID.store(false, Ordering::Release);
                 viengine_gpu::overlay::multiplayer_scene(None);
                 viengine_hle::fov::stream_camera(false);
                 // The server's world rules stay while it is waited for (its crowd off stays off).
                 let kept_world = crate::multiplayer::features::server_off();
                 crate::multiplayer::features::keep_server(kept_world);
-                crate::multiplayer::resources::reset();
                 clear_outbound_batches();
                 viengine_gpu::overlay::radar(None);
-                publish_remote(RemoteUpdate::Reset);
+                if LOST.load(Ordering::Acquire) {
+                    crate::multiplayer::resources::connection_lost();
+                    super::replica::connection_lost();
+                    super::rules::transport_lost();
+                    super::voice::session_ended();
+                    super::characters::body::session_ended();
+                } else {
+                    crate::multiplayer::resources::reset();
+                    publish_remote(RemoteUpdate::Reset);
+                }
                 let why = match &result {
                     _ if SENT_AWAY.load(Ordering::Acquire) => SENT_AWAY_WHY.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                     Err(error) => error.to_string(),
@@ -883,7 +930,8 @@ fn network_loop(config: Config, stop: Arc<AtomicBool>) {
                 };
                 if let Err(error) = result {
                     if !stop.load(Ordering::Acquire) {
-                        tracing::warn!(%error, server = %config.address, "VIEngine network: game connection ended");
+                        // With its cause: the system's own error (closed by the other side, network gone...).
+                        tracing::warn!(error = format_args!("{error:#}"), server = %config.address, "VIEngine network: game connection ended");
                     }
                 }
                 super::netdebug::say(&format!("connection ended: {why}"));
@@ -1176,11 +1224,15 @@ fn handle_line(
             if let Some(off) = fields.get(9).and_then(|v| u8::from_str_radix(v, 16).ok()) {
                 crate::multiplayer::features::server_parts(off, on(7));
             }
+            crate::multiplayer::scripts::set_blocked(fields.get(8).copied().unwrap_or(""));
             *SERVER_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = spawn_of(&fields);
             SERVER_CHARACTER.store(u64::from_str_radix(fields[5], 16).unwrap_or(0), Ordering::Relaxed);
+            // The player keeps the character they have after a lost connection: no new draw.
+            if LOST.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 1000);
             START_CHARACTER.store(pick_start(on(7), seed), Ordering::Relaxed);
-            crate::multiplayer::scripts::set_blocked(fields.get(8).copied().unwrap_or(""));
         }
         "VEHKEY" | "TIME" | "WEATHER" | "BLAST" | "CROWD" | "TRAFFIC" | "CHAR" | "SIGNAL" | "DMG" | "HURT" | "VEH" | "VEHCLEAR" | "OUTFIT" | "LOOK" | "PROP" | "VEHMOVE" | "VHURT" if own_player_id.is_some() => {
             crate::multiplayer::replica::receive(&fields);
@@ -1192,6 +1244,7 @@ fn handle_line(
                 crate::multiplayer::lua::event(name, arguments);
             }
         }
+        "SYNCED" if own_player_id.is_some() => synced(remote_sequences),
         "WORLD" => {
             if let Some(world) = parse_world(&fields) {
                 publish_remote(RemoteUpdate::World(world));
@@ -2136,6 +2189,49 @@ mod transport_tests {
         let second = read(&two.expect("POS\t")?);
         assert_eq!((second.seat_index, second.in_vehicle), (Some(0), Some(car_key)));
         assert!(crate::multiplayer::replica::receive(&f));
+        Ok(())
+    }
+    /// A driver whose connection is cut drives on, and has the same vehicle again far from where it was lost.
+    #[test]
+    #[ignore = "requires isolated server on port 49879"]
+    fn the_same_vehicle_after_a_lost_connection() -> Result<()> {
+        use crate::multiplayer::sync::{FullState, PlayerSnapshot, Vec3};
+        let key = std::env::var("VIMP_TEST_PUBLIC_KEY")?;
+        let (_lobby, session) = local_bot::join_lobby("e", &key)?;
+        let model = 0x0123_4567_89AB_CDEF_u64;
+        let drive = |x: f32, at_ms, world_key| {
+            encode_player_snapshot(&PlayerSnapshot {
+                transform: crate::multiplayer::sync::TransformState { position: Some(Vec3 { x, y: 900., z: 30. }), ..Default::default() },
+                heading: Some(1.5),
+                full: Some(FullState { at_ms, health: 180, vehicle: model, flags: 1, world_key, ..Default::default() }),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let car = |line: &str| line.split('\t').nth(1).unwrap().parse::<u32>().unwrap();
+        let (mut game, id) = local_bot::join_game(&session, &key)?;
+        game.expect("SYNCED")?;
+        game.send(&drive(0., 1000, None))?;
+        let mine = car(&game.expect("VEHKEY\t")?);
+        // Cut and seen by the server, then cut with the old connection still there.
+        for (x, at_ms, old_stays) in [(400., 5000, false), (900., 9000, true)] {
+            let old = if old_stays { Some(game) } else { drop(game); None };
+            thread::sleep(Duration::from_millis(400));
+            let again;
+            (game, again) = local_bot::join_game(&session, &key)?;
+            assert_eq!(again, id);
+            let standing = game.expect("VEH\t")?;
+            assert_eq!(standing.split('\t').nth(7), Some(mine.to_string().as_str()), "told before SYNCED: {standing}");
+            game.expect("SYNCED")?;
+            game.send(&drive(x, at_ms, Some(mine)))?;
+            assert_eq!(game.expect("VEHKEY\t")?, format!("VEHKEY\t{mine}\t{at_ms}"));
+            drop(old);
+        }
+        // Another player does not take a vehicle from that far.
+        let (_l, mut other, _) = local_bot::join_with_id("f", &key)?;
+        other.expect("SYNCED")?;
+        other.send(&drive(0., 1000, Some(mine)))?;
+        assert!(other.expect("VEHKEY\t").is_err());
         Ok(())
     }
     /// `server.cfg`: `vehicle_theft = on`, the rest as by default, and a resource whose

@@ -39,7 +39,8 @@ local function draw(force)
             background2 = o.a or 255, radius = fy(o.r or 0), line = o.line and fy(o.line), soft = o.soft and fy(o.soft), shape = o.shape, layer = o.layer })
     end
     if mapOn then
-        rect('mapshade', -6, -4, W + 12, MAP + 12, { c = { 0, 0, 8 }, a = 120, r = 13, soft = 10, layer = 1 })
+        -- (The engine's minimap is under the pages and has its own shade: this one would darken it.)
+        if not SetEngineMinimap then rect('mapshade', -6, -4, W + 12, MAP + 12, { c = { 0, 0, 8 }, a = 120, r = 13, soft = 10, layer = 1 }) end
         rect('mapedge', -1, -1, W + 2, MAP + 2, { c = { 214, 220, 240 }, c2 = { 170, 176, 206 }, a = 170, r = 9, line = 2, layer = 9 })
         TriggerEvent('VIMP:minimapArea', left, top, fx(W), fy(MAP))
     end

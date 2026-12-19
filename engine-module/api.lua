@@ -519,6 +519,23 @@ end
 AddEventHandler('__command',function(owner,line)
     if owner==RESOURCE then execute(line) end
 end)
+-- The server's minimap drawn by the engine, anew for each picture shown: it moves as smoothly as the game. o: x, y, w,
+-- h (0..1 of the screen), zoom, blips and destination ({ x =, y = }, in the world), players (false: not shown), hidden
+-- (ids of players not shown), headingSign, footOffset, carOffset (degrees); nil: not shown any more. The map is the
+-- resource's own files: tiles/tiles.txt and tiles/<level>_<x>_<y>.jpg, 512 x 512, in its manifest's "files".
+-- False: not possible here (no tiles on this PC). With vimp_minimap = off in server.cfg nothing is drawn.
+function SetEngineMinimap(o)
+    if not o then return host('minimap', '') == '1' end
+    local function at(p) return ('%.2f %.2f'):format(p.x, p.y) end
+    local blips, hidden = {}, {}
+    for _, b in ipairs(o.blips or {}) do
+        if tonumber(b.x) and tonumber(b.y) then blips[#blips + 1] = at(b) end
+    end
+    for _, id in ipairs(o.hidden or {}) do hidden[#hidden + 1] = tostring(id) end
+    return host('minimap', ('%.5f %.5f %.5f %.5f %.3f %d %.2f %.2f %d\t%s\t%s\t%s'):format(o.x, o.y, o.w, o.h, o.zoom or 1,
+        (o.headingSign or -1) < 0 and -1 or 1, o.footOffset or 0, o.carOffset or 0, o.players == false and 0 or 1,
+        table.concat(blips, ' '), o.destination and at(o.destination) or '', table.concat(hidden, ' '))) == '1'
+end
 function IsPauseMenuOpen() return host('pause')=='1' end
 -- VIMP's own pause menu (Escape): opened on a tab ('session', 'friends', 'keyboard'...); off, the game's own
 -- menu is back; a button of the server's in it, which runs a command.
@@ -728,8 +745,7 @@ function DoesEntityExist(e)
 end
 function GetEntityHeading(e)
     if e == PlayerPedId() then
-        local h = tonumber(host('facing'))
-        if h then return h end
+        return tonumber(host('facing'))   -- never asked of the game: each wait held every script
     end
     local p = player(e) and GetPlayerPosition(e - 1)
     if p and p.heading then return p.heading end
@@ -779,6 +795,8 @@ function GetNetworkDebug()
     for line in text:gmatch('[^\n]+') do out[#out + 1] = line end
     return out
 end
+-- The model of the vehicle this player is in, without waiting for the game: 0 on foot, nil when unknown.
+function GetOwnVehicleModel() return tonumber(host('carmodel')) end
 -- The vehicle this player is in, read by the engine every 100 ms: { speed (metres a second), engine (its
 -- condition, 0..1), fuel (what is left, 0..1; nil without a tank), driver }; nil on foot or when unknown.
 function GetOwnDrive()

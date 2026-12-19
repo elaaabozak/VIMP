@@ -30,8 +30,10 @@ pub(in super::super) fn changing() -> bool {
 pub(in super::super) fn current() -> u64 {
     CURRENT.load(Ordering::Relaxed)
 }
+/// The connection is lost: the same one is waited for, or the game closes. The player keeps the character they have:
+/// forgotten, another was put in its place after the reconnection, once out of the car (user test 2026-12-19 02:58).
 pub(in super::super) fn session_ended() {
-    choose(0);
+    let _ = CHOSEN.compare_exchange(0, current(), Ordering::Relaxed, Ordering::Relaxed);
 }
 
 const TRIES: u8 = 5;
@@ -100,6 +102,9 @@ impl Body {
 
     fn step(&mut self, at: [f32; 3], ped: Handle, seat: Seat, now: Instant) {
         let joined = network::local_player_id().is_some();
+        if !joined && self.made.is_some() {
+            return; // the connection is lost for a moment: the character stays
+        }
         let want = match CHOSEN.load(Ordering::Relaxed) {
             _ if !joined => 0,
             0 => network::own_start_character(),

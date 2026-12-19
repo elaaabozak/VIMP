@@ -6,6 +6,7 @@ if not Config or not Config.Enabled then return end
 -- the speed above them.
 local T = 736                                -- the screen's height in the units below, as the microphone's
 local GREEN, AMBER, RED = { 70, 200, 110 }, { 255, 184, 84 }, { 255, 84, 84 }
+local EMPTY = Config.EmptyAt or 0.015        -- this part of the tank left: empty
 local shown, made, last, iconKey = {}, {}, nil, {}
 
 local function draw(speed, engine, fuel)
@@ -93,7 +94,7 @@ CreateThread(function()
         away = d and 0 or away + 1
         if d and not IsPauseMenuOpen() then
             local speed = d.speed * (Config.Unit == 'kmh' and 3.6 or 2.236936)
-            draw(math.floor(speed + 0.5), Config.Engine and percent(d.engine) or nil, Config.Fuel and percent(d.fuel) or nil)
+            draw(math.floor(speed + 0.5), Config.Engine and percent(d.engine) or nil, Config.Fuel and d.fuel and (d.fuel <= EMPTY and 0 or percent(d.fuel)) or nil)
         elseif IsPauseMenuOpen() or away >= 3 then draw() end
     end
 end)
@@ -103,11 +104,11 @@ if Config.Fuel and Config.StopWhenEmpty and SetVehicleEngineOn then
     CreateThread(function()
         local stopped
         while true do
-            Wait(500)
+            Wait(stopped and 1000 or 250)   -- each order waits for the game: less often once it is stopped
             local d = GetOwnDrive and GetOwnDrive()
-            if d and d.driver and d.fuel and (d.fuel <= 0.005 or stopped) then
+            if d and d.driver and d.fuel and (d.fuel <= EMPTY or stopped) then
                 local car = GetOwnVehicle()
-                if car ~= 0 and d.fuel <= 0.005 then
+                if car ~= 0 and d.fuel <= EMPTY then
                     SetVehicleEngineOn(car, false, false, true)
                     stopped = car
                 elseif car ~= 0 then

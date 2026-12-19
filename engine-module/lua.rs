@@ -8,7 +8,7 @@
 //! native code, 64 MB at most, and [`DEADLINE`] for each entry.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -90,6 +90,30 @@ fn keep_state(json: &str) -> Option<()> {
     }
     Some(())
 }
+/// The values from before a lost connection that the server has not told again yet.
+static STALE: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+fn stale() -> std::sync::MutexGuard<'static, BTreeSet<(String, String)>> {
+    STALE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Whether a value told after a lost connection is the one known already: the scripts hear nothing.
+fn told_again(json: &str) -> Option<bool> {
+    let (bag, rest) = json.strip_prefix("[\"")?.split_once("\",\"")?;
+    let (key, value) = rest.strip_suffix(']')?.split_once("\",")?;
+    let was_stale = stale().remove(&(bag.to_owned(), key.to_owned()));
+    Some(was_stale && shared_state().get(bag).and_then(|b| b.get(key)).is_some_and(|v| v == value))
+}
+/// The connection is lost and waited for: the scripts and the values stay.
+pub(super) fn connection_lost() {
+    let keys: Vec<_> = shared_state().iter().flat_map(|(bag, b)| b.keys().map(|k| (bag.clone(), k.clone()))).collect();
+    stale().extend(keys);
+}
+/// The server told its values again: those it did not are gone.
+pub(super) fn synced() {
+    let gone = std::mem::take(&mut *stale()); // let go before the loop: `event` takes it too
+    for (bag, key) in gone {
+        event("__state", &format!("[\"{bag}\",\"{key}\",null]"));
+    }
+}
 pub(super) fn player_left(id: u32) {
     shared_state().remove(&format!("player:{id}"));
 }
@@ -120,6 +144,9 @@ pub(super) fn event(name: &str, arguments: &str) {
             return;
         }
         "__state" => {
+            if told_again(arguments) == Some(true) {
+                return;
+            }
             if keep_state(arguments).is_none() {
                 return;
             }
@@ -142,6 +169,7 @@ pub(super) fn reset() {
         tell(Message::Reset);
     }
     TO_SERVER.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    stale().clear();
     shared_state().clear();
 }
 
@@ -272,6 +300,7 @@ impl Drop for State {
         }
         COMMANDS.lock().unwrap_or_else(|e|e.into_inner()).retain(|_,r|r!=&self.context.resource);
         viengine_hle::modules::pages::clear(&self.context.resource);
+        super::minimap::stop(&self.context.resource);
     }
 }
 
@@ -326,6 +355,11 @@ extern "C" fn host(
     }
 }
 
+/// VIMP's pause menu, or the engine's own settings, are open.
+pub(super) fn pause_open() -> bool {
+    viengine_hle::settings::is_open() || page_input::owned_by(MENU)
+}
+
 fn yes(v: bool) -> Option<String> {
     Some(if v { "1" } else { "0" }.to_owned())
 }
@@ -350,7 +384,7 @@ fn answer(context: &mut Context, op: &str, argument: &str) -> Option<String> {
             super::cache::part(resource, file, part)
         }
         "talking" => yes(match argument.parse::<u32>() {
-            Ok(id) if Some(id) != super::network::local_player_id() => super::voice::player_talking(id),
+            Ok(id) if Some(id) != super::network::player_id() => super::voice::player_talking(id),
             _ => super::voice::talking(),
         }),
         "voice" => yes(super::voice::here()),
@@ -384,7 +418,8 @@ fn answer(context: &mut Context, op: &str, argument: &str) -> Option<String> {
                 _=>"keyboard"
             }.into())
         }
-        "facing" => viengine_hle::vehicle::on_foot_heading().map(|v|v.to_string()),
+        "facing" => viengine_hle::vehicle::on_foot_heading().or_else(super::calls::own_heading).map(|v|v.to_string()),
+        "carmodel" => super::calls::own_vehicle_model().map(|m| (m as i64).to_string()),
         "carheading" => super::rules::car_heading().map(|v| v.to_string()),
         "vitals" => super::calls::vitals(),
         "drive" => super::calls::drive(),
@@ -425,7 +460,8 @@ fn answer(context: &mut Context, op: &str, argument: &str) -> Option<String> {
             yes(f.len() == 3 && page_keys::add(&context.resource, f[0], f[1], f[2]))
         }
         "keyof" => page_keys::key_of(&context.resource, argument),
-        "pause" => yes(viengine_hle::settings::is_open() || page_input::owned_by(MENU)),
+        "pause" => yes(pause_open()),
+        "minimap" => yes(super::minimap::set(&context.resource, argument)),
         "command" => {
             let mut registry=COMMANDS.lock().unwrap_or_else(|e|e.into_inner());
             if registry.len()>=1024 || argument.is_empty() || argument.len()>64 {return yes(false)}
@@ -478,7 +514,7 @@ fn answer(context: &mut Context, op: &str, argument: &str) -> Option<String> {
                 .collect();
             Some(format!("[{}]", players.join(",")))
         }
-        "me" => super::network::local_player_id().map(|id| id.to_string()),
+        "me" => super::network::player_id().map(|id| id.to_string()),
         "myname" => std::env::var("VI_PLAYER_NAME").ok(),
         "position" => {
             super::local_player_position().map(|p| format!("{{\"x\":{},\"y\":{},\"z\":{}}}", p.x, p.y, p.z))
@@ -820,6 +856,24 @@ mod tests {
 
     fn sent() -> Vec<String> {
         outbound()
+    }
+
+    #[test]
+    fn the_server_s_values_stay_through_a_lost_connection() {
+        let _alone = super::super::replica::tests::alone();
+        shared_state().clear();
+        for line in [r#"["test:lost","a",1]"#, r#"["test:lost","b",2]"#, r#"["test:lost","c",3]"#] {
+            keep_state(line);
+        }
+        connection_lost();
+        assert_eq!(told_again(r#"["test:lost","a",1]"#), Some(true));
+        assert_eq!(told_again(r#"["test:lost","b",5]"#), Some(false), "another value: the scripts hear it");
+        assert_eq!(told_again(r#"["test:lost","a",1]"#), Some(false), "set again later: heard as always");
+        assert_eq!(stale().iter().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["c"]);
+        synced();
+        let left = shared_state().remove("test:lost").unwrap();
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert!(stale().is_empty());
     }
 
     #[test]

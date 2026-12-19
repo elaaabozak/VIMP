@@ -13,10 +13,13 @@ pub struct Script {
 struct Resources {
     pending: BTreeMap<String, Vec<Script>>,
     active: BTreeMap<String, Vec<Script>>,
+    /// Those still running from before a lost connection, until the server tells them again.
+    kept: BTreeMap<String, Vec<Script>>,
 }
 static RESOURCES: Mutex<Resources> = Mutex::new(Resources {
     pending: BTreeMap::new(),
     active: BTreeMap::new(),
+    kept: BTreeMap::new(),
 });
 
 pub fn snapshot() -> Option<BTreeMap<String, Vec<Script>>> {
@@ -28,6 +31,19 @@ pub(crate) fn reset() {
     if let Ok(mut state) = RESOURCES.lock() {
         *state = Resources::default();
     }
+}
+/// The connection is lost and waited for: the scripts go on, with what the player chose in them.
+pub(crate) fn connection_lost() {
+    super::lua::connection_lost();
+    RESOURCES.lock().unwrap_or_else(|e| e.into_inner()).lost();
+}
+/// The server told all its resources again: those it did not are stopped.
+pub(crate) fn synced() {
+    let gone = RESOURCES.lock().unwrap_or_else(|e| e.into_inner()).forget_kept();
+    for name in gone {
+        super::lua::stop(&name);
+    }
+    super::lua::synced();
 }
 fn component(s: &str) -> bool {
     !s.is_empty()
@@ -80,6 +96,19 @@ pub(crate) fn receive(fields: &[&str]) -> Result<()> {
     state.apply(fields)
 }
 impl Resources {
+    fn lost(&mut self) {
+        self.pending.clear();
+        self.kept.append(&mut self.active);
+    }
+    fn forget_kept(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.kept).into_keys().collect()
+    }
+    /// Whether these very files run already, from before a lost connection.
+    fn runs(&mut self, name: &str, files: &[Script]) -> bool {
+        self.kept.remove(name).is_some_and(|old| {
+            old.len() == files.len() && old.iter().zip(files).all(|(a, b)| a.name == b.name && a.source == b.source)
+        })
+    }
     fn apply(&mut self, fields: &[&str]) -> Result<()> {
         let name = *fields
             .get(1)
@@ -114,8 +143,16 @@ impl Resources {
                     .pending
                     .remove(name)
                     .ok_or_else(|| anyhow::anyhow!("No staged files"))?;
+                let kept = self.kept.contains_key(name);
+                let runs = self.runs(name, &files);
                 #[cfg(not(test))]
-                super::lua::start(name, files.clone());
+                if !runs {
+                    if kept {
+                        super::lua::stop(name);
+                    }
+                    super::lua::start(name, files.clone());
+                }
+                let _ = (kept, runs);
                 self.active.insert(name.into(), files);
             }
             ["CSTOP", _] => {
@@ -123,6 +160,7 @@ impl Resources {
                 #[cfg(not(test))]
                 super::lua::stop(name);
                 self.active.remove(name);
+                self.kept.remove(name);
             }
             _ => anyhow::bail!("Malformed resource message"),
         }
@@ -136,6 +174,20 @@ fn lua_payloads_decode() {
     assert_eq!(&*decode("w6k=").unwrap(), "\u{e9}");
     assert_eq!(&*decode("cHJpbnQoJ2EvYj8+Jyk=").unwrap(), "print('a/b?>')");
     assert!(decode("YQ=").is_err() && decode("Y*==").is_err() && decode("G0x1").is_err());
+}
+#[test]
+fn scripts_go_on_through_a_lost_connection() {
+    let script = |text: &str| vec![Script { name: "a.lua".into(), source: text.into() }];
+    let mut r = Resources::default();
+    for name in ["same", "changed", "gone"] {
+        r.active.insert(name.into(), script("a"));
+    }
+    r.lost();
+    // Lost again before the server had told everything: nothing is forgotten.
+    r.lost();
+    assert!(r.active.is_empty() && r.runs("same", &script("a")) && !r.runs("changed", &script("b")));
+    assert!(!r.runs("same", &script("a")), "once only: a restart is a restart");
+    assert_eq!(r.forget_kept(), ["gone"]);
 }
 #[test]
 fn resource_lifecycle() {
