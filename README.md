@@ -33,6 +33,7 @@ Whether you want to jump into a session with friends, run your own dedicated ser
 <img width="1344" height="756" alt="Gemini_Generated_Image_56r4h156r4h156r4" src="https://github.com/user-attachments/assets/2c18f45f-f034-4d57-b0ad-b1a0d92c6ccf" />
 <img width="1310" height="736" alt="Gemini_Generated_Image_t0zvbdt0zvbdt0zv" src="https://github.com/user-attachments/assets/553039c0-1b9d-42c4-bcd0-1a7cd8eff244" />
 <img width="1312" height="763" alt="Gemini_Generated_Image_owaooiowaooiowao" src="https://github.com/user-attachments/assets/df7a60fd-259e-474c-ab7a-9ceb16011b4a" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-19 045856" src="https://github.com/user-attachments/assets/c61c387e-c132-4675-94f3-6172bafc216f" />
 <img width="1344" height="756" alt="Gemini_Generated_Image_boeai2boeai2boea" src="https://github.com/user-attachments/assets/1984cd35-951c-4ab2-ab0f-0cb851d29992" />
 
 
