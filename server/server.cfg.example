@@ -1,0 +1,216 @@
+# ==========================================================================
+#  VIMP dedicated server - server.cfg
+#  Read at every start of "Launch Server.exe". Edit it with any text editor,
+#  then restart the server. Lines starting with # are comments.
+#  Delete this file to run the setup questions again.
+#
+#  Security: every connection is encrypted. server.key (made at the first
+#  start, beside this file) is this server's identity key: players' VIMP
+#  checks it at every join. Back it up with server.id and never share it.
+# ==========================================================================
+
+# VIMP public listing: restart the server after a change.
+# public = 1 lists the server. public = 0 hides it from the list.
+# name and mode give the server name and the game type (e.g. Roleplay).
+# description shows under the name. When empty, the site gets motd.
+# The site shortens long texts. Hovering shows the full text.
+# country takes two letters (FR, RO...). Leave empty if unknown.
+# banner_url takes a direct HTTPS link to your picture, without spaces.
+# Example: https://vimp.fr/banners/my-server.jpg (3:1 recommended).
+# story = on turns on the story missions and events. off turns them off.
+# ambient_peds = on turns on local traffic and passers-by.
+# This option does not sync NPCs between players.
+# discord_required = 1 requires Discord. 0 also allows joining by IP and PC.
+# Free slots depend on max_players and the players connected.
+# The relay measures the ping. The resources listed are the server's.
+# Put no private data in public texts.
+
+# The name shown in the server list and to players who join.
+name = VIMP server
+
+# The message shown to players when they join.
+motd = Welcome!
+
+# The game mode shown in the server list.
+mode = Free roam
+
+# The line under the name in the server list (empty: the motd).
+description = 
+
+story = off
+
+# More of the game's own scripts to stop on every player's game: names or hashes (0x...), comma
+# separated. Each script that runs is written once in VIMP.log ("a game script runs hash=...").
+# Optional advanced override. Built-in rules need no block_scripts list. With game_map = off, the game map is blocked on hold and release. Rules stay active during reconnection.
+block_scripts =
+ambient_peds = off
+
+# Each part of the game's own world on its own (on/off; empty: as ambient_peds, which is then the
+# pedestrians alone). Traffic covers moving and parked vehicles. Police is also off while story is off.
+ambient_traffic =
+ambient_police =
+ambient_trains =
+ambient_boats =
+
+# The weather, the same for every player. shared: the game of one player (the first one in) goes on
+# with its own weather cycle and every other game is given it; game: each player keeps their own;
+# or a weather's name (clear, clouds, rain, thunder, foggy...) or key in hex: that one for everyone.
+# Shared also sends available rain intensity and wind speed every 5 seconds. wind_direction in degrees (0-359), or game for local wind.
+wind_direction = 0
+weather = shared
+
+# VIMP's own proximity voice (hold N to talk): how many metres a voice carries; 0 turns voice off.
+# The rule voice (below) mutes everyone, and SetServerRule("voice", false, id) one player.
+voice_range = 30
+
+# Optional public 3:1 image for the web listing. Use a direct HTTPS image URL.
+# Example: banner_url = https://example.org/images/server.jpg
+banner_url =
+
+# The server's country, two letters (FR, BE, CH, CA, US...): its flag in the list.
+country = 
+
+# The TCP port players connect to (default 30120). Open/forward it in your
+# router and firewall so friends can join over the Internet.
+port = 30120
+
+# How many players may be connected at once (1 to 1024).
+max_players = 1024
+
+# A password players must give to join (address written password@ip:port).
+# Leave empty for no password.
+password = 
+
+# 1: the server answers server-list queries (it shows in the list).
+# 0: hidden; players join only by typing its address.
+public = 1
+
+# 1: the server-list answer (INFO) also lists the Discord ids of the players on
+# the server, so VIMP can show where friends play. 0 (default): anyone asking
+# the list does not learn who plays here.
+info_discord_ids = 0
+
+# Resources (mods, scripts) to load, one "ensure <folder>" per line.
+# Each is a folder in the resources folder beside Launch Server.exe.
+ensure VIMPServer
+ensure VIMPChat
+# VIMPFreeroam: Spawn, Freeroam, Vehicle, Dashboard.
+# VIMPHealth: Health, Weapons. VIMPMaps: Blips, Maps, Icon.
+# In each config.lua set the relevant section Enabled flag to false to disable it.
+ensure VIMPFreeroam
+ensure VIMPHealth
+ensure VIMPMaps
+ensure VIMPGuard
+
+# 1 requires Discord. 0 also allows a connection using IP and PC hashes.
+# Discord-based staff permissions still require a verified account.
+discord_required = 1
+
+# The server list: a public server tells this list it is there.
+master_list = http://127.0.0.1:30110
+
+# 1: this server is the master list too (for everyone's servers), on this port.
+master = 0
+master_port = 30110
+
+# The loading screen players see while their game starts. A picture (.jpg or
+# .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside
+# Launch Server.exe (or full paths). VIMP downloads them once. Empty picture or music: none.
+loading_image = 
+loading_music = 
+# A line under the server's name, and the server's Discord invite.
+loading_text = 
+discord_link = 
+
+# Staff, by Discord id (comma between ids). Admins: the admin menu in game
+# (F5 teleport to a player, F6 a vehicle, kick, ban, unban, the ban list, kill,
+# heal, notify). Moderators: teleport only (the server refuses the rest).
+admins = 
+moderators =
+
+# What players may do on this server, on or off. Server Lua can change these
+# while it runs, for everyone or for one player: SetServerRule("pvp", false, id).
+# Players can hurt each other.
+pvp = on
+# A player can pull another one out of their vehicle. Off: they take a free seat
+# instead, and nothing happens when the vehicle is full.
+vehicle_theft = off
+# Characters and vehicles can be searched.
+loot = off
+# The special ability, and the slow motion of crashes and jumps.
+slow_motion = off
+# The game's quick-select wheel, pings and story character wheel.
+quick_select = off
+# The game's own parts below are all off by default: turn on the ones your server wants.
+# Off: GetPedMoney returns 0 and SetPedMoney ignores writes for the local player.
+# No periodic reset. Keep balances in server Lua. Pickup and mission rewards still need testing.
+money = off
+# Share the station between players. Does not disable the local radio wheel.
+radio = on
+# The game's phone: in co-op (story = on) and for the host only, the player whose
+# game runs on the server's own PC. Off for everyone else, whatever is written here.
+# A co-op server on a separate machine (a VPS): nobody has the phone.
+# The host joins through 127.0.0.1 or their local address: through their internet
+# address they may not be recognised.
+# phone = off also blocks the long press for WAiNKit. Lua bindings remain active.
+phone = off
+# Calling the story companion and the companion's pings.
+companion = off
+# Switching between the two story characters.
+character_switch = off
+# The weapon wheel. Off blocks the wheel while resource bindings remain available.
+weapon_wheel = off
+# The emote wheel and emotes.
+emotes = off
+# The game's minimap and the players' radar of the engine. Off: both hidden on screen.
+minimap = off
+# VIMP's own proximity voice (hold N to talk), within voice_range. Off for one player: they are muted.
+# Your server has its own voice script? voice = off: VIMP's voice, its key and its microphone icon are gone.
+voice = on
+# The game's own HUD: money, health, focus and stamina. Off: hidden on screen (VIMPHealth shows its own bars).
+game_hud = off
+# The game's highlight mode: both sticks make loot and doors glow.
+highlight = off
+# The game's own map (pause screen). Off: only your server's map, VIMPMaps (M).
+game_map = off
+# The game's own interactions with the world: shop counters, drinks machines, tills (the F prompts).
+interactions = off
+# Street scenes: the characters the game places sitting, working, talking or smoking. Off: removed, even with ambient_peds = on.
+# With ambient_peds = off they are off too, whatever is written here.
+scenarios = off
+# The game's parked vehicles. Off: removed, even with ambient_traffic = on. Vehicles of players and of the server stay.
+# With ambient_traffic = off they are off too, whatever is written here.
+parked_vehicles = off
+# The game's own lines said by the players' characters. Off: they stay silent (VIMP's voice is not changed).
+speech = off
+
+# Outgoing state. Server Lua may restrict each viewer further.
+# Other players' presence and position. Off also hides their related states.
+sync_players = on
+# Vehicles and who is in them. Needed by vehicle_damage and vehicle_look.
+# Includes horn, siren, radio station (when radio is on) and light commands from monitored game scripts and client Lua.
+sync_vehicles = on
+# Characters' model and outfit.
+sync_appearance = on
+# Remote characters' shown health. Does not change the damage dealt.
+sync_health = on
+# Jumps, climbing, crouching and falls.
+sync_animations = on
+# Remote characters' equipment and aim.
+sync_equipment = on
+# Props moved or broken on the map.
+sync_props = on
+# Shared clock from time_start and time_minute_ms.
+sync_time = on
+# Explosions seen by one player's game, made in the others' (grenades, rockets, vehicles).
+sync_explosions = on
+# Pedestrians: the game of the lowest player id in a zone keeps its own, the players near it see copies of them.
+sync_crowd = on
+# Traffic, driver, three passenger seats and impact motion shared by the lowest player ID within 150 m.
+sync_traffic = on
+# Visible vehicle damage. Players who join later see the damage reported before parking.
+sync_vehicle_damage = on
+# Paint and parts, also after parking and a change of driver.
+sync_vehicle_look = on
+# Speed and movement vector.
+sync_velocity = on

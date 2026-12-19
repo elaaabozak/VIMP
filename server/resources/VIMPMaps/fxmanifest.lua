@@ -1,0 +1,13 @@
+fx_version 'cerulean'
+game 'gta6'
+name 'VIMPMaps'
+version '1.0.0'
+dependency 'VIMPServer'
+shared_script 'config.lua'
+server_script 'server/blips.lua'
+client_script 'client/blips.lua'
+server_script 'server/maps.lua'
+client_script 'client/maps.lua'
+server_script 'server/icon.lua'
+client_script 'client/icon.lua'
+files { 'tiles/tiles.txt', 'tiles/*.jpg' }
